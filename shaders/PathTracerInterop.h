@@ -366,6 +366,9 @@ enum MaterialOverrideFlags
 	MATERIAL_OVERRIDE_NO_SPECULAR = 1,
 	// No transmission: transmissive materials become opaque, and shadow rays stop passing them.
 	MATERIAL_OVERRIDE_NO_TRANSMISSION = 2,
+	// No multiple-scattering energy compensation (Turquin 2019) on the GGX lobes: rough specular
+	// loses the energy single scattering misses.
+	MATERIAL_OVERRIDE_NO_MULTISCATTER = 4,
 };
 
 // How next event estimation picks one light from the light buffer.

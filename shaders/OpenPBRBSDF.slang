@@ -75,7 +75,18 @@
 //   the transmission. Both carry the same (1 - E(wo)) albedo scaling, for the interface on the way in.
 //   transmissionColour with zero depth is applied once, on entry. With depth > 0 the renderer
 //   should convert it to medium extinction instead.
-//   No multiple-scattering compensation for the GGX lobes.
+//
+// Multiple scattering
+//   The GGX lobes (base reflection and transmission, metal, coat) get Turquin's energy compensation
+//   (Turquin 2019, "Practical multiple scattering compensation for microfacet models"): each is scaled by
+//   1 + F0 (1 - E_ss(wo)) / E_ss(wo), with E_ss the directional albedo of white single-scattering GGX
+//   (GGXWhiteAlbedo) and F0 the lobe's Fresnel at normal incidence standing in for its average. The
+//   albedos the layers under a lobe are scaled by (E and E_c) take the same factor, so what the
+//   compensation adds to a reflection comes out of what reaches the base. Dielectric transmission takes
+//   1 + (1 + F0) k, k = (1 - E_ss) / E_ss, which with the reflection's 1 + F0 k makes a white interface
+//   lossless when its directional Fresnel is F0 (Turquin's dielectric tables, without their eta
+//   dependence); above F0, as with total internal reflection, it still loses some. Off with
+//   microfacetMultiScatter, which leaves every lobe single scattering.
 
 static const float PI = 3.14159265358979;
 
@@ -124,6 +135,9 @@ struct OpenPBRBaseParams
     float3 fuzzColour;
     float fuzzRoughness;
 
+    // Turquin's multiple-scattering compensation for the GGX lobes, see Multiple scattering.
+    bool microfacetMultiScatter;
+
     bool geometryThinWalled;
     float3 geometryTangent;
     float3 geometryBitangent;
@@ -162,6 +176,7 @@ struct OpenPBRContext
     float boundedB;     // lower bound of the bounded cap, b in Eto and Tokuyoshi 2023, Listing 1
     float reflPdfScale; // bounded VNDF reflection PDF divided by D(h), Listing 2
     float vndfPdfScale; // spherical cap VNDF PDF divided by D(m) * dot(wo, m), equation 7
+    float msK;          // (1 - E_ss(wo)) / E_ss(wo) of the base's GGX, 0 without compensation
 
     // The coat, all of it unused without one or inside.
     float3 coatN;          // geometryCoatNormal in the local frame
@@ -171,6 +186,7 @@ struct OpenPBRContext
     float coatLambdaO;     // the coat's lambdaO, boundedB and reflPdfScale, in a frame around coatN
     float coatBoundedB;
     float coatReflPdfScale;
+    float coatMsScale;     // the coat's multiple-scattering compensation at wo, 1 without it
     float coatExponentO;   // CoatAbsorptionExponent at wo
     float3 coatDarkening;  // CoatDarkening at wo, 1 without a coat
 };
@@ -317,6 +333,35 @@ float GGXG2(float3 wi, float lambdaO, float2 alpha)
     return 1.0 / (1.0 + GGXLambda(wi, alpha) + lambdaO);
 }
 
+// Directional albedo E_ss of white (F = 1) single-scattering GGX with the height-correlated G2 above:
+// a minimax polynomial, within 1.1% (relative) of the numerically integrated albedo for every roughness and
+// for cos(theta_o) down to 0.001. It is fitted in x = sqrt(1 - G1(wo)) = sqrt(lambdaO / (1 + lambdaO)) rather
+// than cos(theta_o): the albedo is smooth in x, while in the angle it drops steeply where alpha nears
+// cos(theta_o), and as roughness goes to 0 at a grazing view it tends to a function of G1(wo) alone, not to 1.
+// lambdaO is GGXLambda(wo, alpha), roughness the perceptual one (alpha = roughness^2, the RMS alpha when
+// anisotropic).
+float GGXWhiteAlbedo(float lambdaO, float roughness)
+{
+    float x = sqrt(lambdaO / (1.0 + lambdaO));
+    float r = saturate(roughness);
+    float c0 = 1.01002 + r * (-0.201449 + r * (1.72431 + r * (-4.5335 + r * (2.01969 + r * (0.339653 + r * -0.053356)))));
+    float c1 = -0.213163 + r * (-0.411253 + r * (1.97101 + r * (-0.70897 + r * (-0.426531 + r * -0.053783))));
+    float c2 = -1.84098 + r * (-2.24042 + r * (1.42281 + r * (4.39692 + r * -3.06038)));
+    float c3 = 7.61866 + r * (5.97573 + r * (-10.6393 + r * 3.42739));
+    float c4 = -10.1012 + r * (-3.48368 + r * 3.71391);
+    float c5 = 5.43271 + r * 0.832348;
+    float c6 = -0.935827;
+    float E = c0 + x * (c1 + x * (c2 + x * (c3 + x * (c4 + x * (c5 + x * c6)))));
+    // The fit's minimum is 0.305; the floor only guards the division in GGXMultiScatterK.
+    return clamp(E, 0.25, 1.0);
+}
+
+// (1 - E_ss) / E_ss, so that a lobe with Fresnel F0 at normal incidence is compensated by 1 + F0 k.
+float GGXMultiScatterK(float lambdaO, float roughness)
+{
+    return 1.0 / GGXWhiteAlbedo(lambdaO, roughness) - 1.0;
+}
+
 // Fresnel
 
 // eta = transmitted side IOR / incident side IOR, cosI > 0
@@ -437,10 +482,25 @@ float3 EvalEON(float3 rho, float r, float3 wi, float3 wo)
 
 // Coat: a white GGX dielectric of IOR coatIor on its own normal, over the base.
 
-// The coat's directional albedo E_c at cos(theta) mu from its normal.
+// The coat's multiple-scattering compensation 1 + F0 k (see Multiple scattering) for a view whose
+// GGXLambda with the coat's alpha is lambda.
+float CoatMultiScatterScale(OpenPBRBaseParams p, float lambda)
+{
+    if (!p.microfacetMultiScatter)
+        return 1.0;
+    return 1.0 + FresnelF0(CoatIor(p)) * GGXMultiScatterK(lambda, p.coatRoughness);
+}
+
+// The coat's directional albedo E_c at cos(theta) mu from its normal, msScale its CoatMultiScatterScale there.
+float CoatAlbedo(OpenPBRBaseParams p, float mu, float msScale)
+{
+    return saturate(DielectricAlbedo(mu, p.coatRoughness, FresnelF0(CoatIor(p))) * msScale);
+}
+
 float CoatAlbedo(OpenPBRBaseParams p, float mu)
 {
-    return DielectricAlbedo(mu, p.coatRoughness, FresnelF0(CoatIor(p)));
+    float a = GGXAlpha(p.coatRoughness, 0.0).x;
+    return CoatAlbedo(p, mu, CoatMultiScatterScale(p, GGXLambda(IsotropicDirection(mu), a.xx)));
 }
 
 // Half the coat colour's exponent for one crossing at cos(theta) mu from the coat normal: the path length
@@ -517,7 +577,7 @@ float EvalPdfCoat(OpenPBRBaseParams p, OpenPBRContext c, float3 wi, out float pd
     float ndf = GGXD(IsotropicDirection(dot(h, c.coatN)), alpha);
     pdf = ndf * c.coatReflPdfScale;
     float F = FresnelDielectric(saturate(dot(c.wo, h)), CoatIor(p));
-    return F * ndf * GGXG2(IsotropicDirection(cosI), c.coatLambdaO, alpha) / (4.0 * c.coatCos);
+    return c.coatMsScale * F * ndf * GGXG2(IsotropicDirection(cosI), c.coatLambdaO, alpha) / (4.0 * c.coatCos);
 }
 
 // Fuzz: Zeltner, Burley and Chiang 2022, "Practical Multiple-Scattering Sheen Using Linearly Transformed
@@ -673,6 +733,24 @@ float3 ThinDeltaTransmittance(OpenPBRBaseParams p, float cosTheta)
     return transmittance;
 }
 
+// The base's multiple-scattering compensation (see Multiple scattering), all 1 without it. The dielectric
+// interface's F0 is that of its Fresnel, fresnelEta, the same seen from either side.
+float DielectricMultiScatter(OpenPBRContext c)
+{
+    return 1.0 + FresnelF0(c.fresnelEta) * c.msK;
+}
+
+float TransmissionMultiScatter(OpenPBRContext c)
+{
+    return 1.0 + (1.0 + FresnelF0(c.fresnelEta)) * c.msK;
+}
+
+// The metal's F0 is F82-tint's at normal incidence, the base colour; specularWeight scales the lobe after.
+float3 MetalMultiScatter(OpenPBRBaseParams p, OpenPBRContext c)
+{
+    return 1.0 + saturate(p.baseWeight * p.baseColour) * c.msK;
+}
+
 OpenPBRContext OpenPBRSetup(OpenPBRBaseParams p, float3 woWorld)
 {
     float3 wo = ToLocal(p, woWorld);
@@ -693,6 +771,7 @@ OpenPBRContext OpenPBRSetup(OpenPBRBaseParams p, float3 woWorld)
     c.boundedB = k * c.wo.z / t;
     c.reflPdfScale = 1.0 / (2.0 * (k * c.wo.z + t));
     c.vndfPdfScale = 2.0 / (c.wo.z + t);
+    c.msK = p.microfacetMultiScatter ? GGXMultiScatterK(c.lambdaO, roughness) : 0.0;
 
     c.fuzzE = 0.0;
     c.fuzzAInv = 1.0;
@@ -706,6 +785,7 @@ OpenPBRContext OpenPBRSetup(OpenPBRBaseParams p, float3 woWorld)
     c.coatLambdaO = 0.0;
     c.coatBoundedB = 0.0;
     c.coatReflPdfScale = 0.0;
+    c.coatMsScale = 1.0;
     c.coatExponentO = 0.0;
     c.coatDarkening = float3(1.0, 1.0, 1.0);
     if (c.inside)
@@ -741,20 +821,22 @@ OpenPBRContext OpenPBRSetup(OpenPBRBaseParams p, float3 woWorld)
         c.coatLambdaO = GGXLambda(v, a.xx);
         c.coatBoundedB = coatK * v.z / coatT;
         c.coatReflPdfScale = 1.0 / (2.0 * (coatK * v.z + coatT));
-        c.coatE = CoatAlbedo(p, c.coatCos);
+        c.coatMsScale = CoatMultiScatterScale(p, c.coatLambdaO);
+        c.coatE = CoatAlbedo(p, c.coatCos, c.coatMsScale);
         c.coatExponentO = CoatAbsorptionExponent(p, c.coatCos);
         c.coatDarkening = CoatDarkening(p, c.coatCos, c.fresnelEta, roughness);
         coatReflected = CoatTransmittance(p, c.coatE, c.coatExponentO, c.coatCos) * c.coatDarkening;
         coatTransmitted = CoatTransmittance(p, c.coatE, c.coatExponentO, 0.0);
     }
 
-    c.E = DielectricAlbedo(c.wo.z, roughness, FresnelF0(c.fresnelEta));
+    // Compensated, so the base's albedo scaling leaves the diffuse what the multiply scattered reflection doesn't take.
+    c.E = saturate(DielectricAlbedo(c.wo.z, roughness, FresnelF0(c.fresnelEta)) * DielectricMultiScatter(c));
 
     float M = p.baseMetalness;
     float T = p.transmissionWeight;
     float S = p.subsurfaceWeight;
 
-    float3 metalF = p.specularWeight * FresnelF82Tint(c.wo.z, p.baseWeight * p.baseColour, p.specularColour);
+    float3 metalF = p.specularWeight * FresnelF82Tint(c.wo.z, p.baseWeight * p.baseColour, p.specularColour) * MetalMultiScatter(p, c);
     float3 diffuseAlbedo = lerp(p.baseWeight * p.baseColour, p.subsurfaceColour, S);
 
     float coatReflectedLuminance = Luminance(coatReflected);
@@ -818,7 +900,7 @@ float3 OpenPBREvalPdfLocal(OpenPBRBaseParams p, OpenPBRContext c, float3 wi, out
         if (c.deltaTransmission)
             return fuzzThroughput * coatScale * fDiffuseT + fCoat;
         float transmissionPdf;
-        float fT = EvalPdfGGXTransmission(wi, c, transmissionPdf) * abs(wi.z);
+        float fT = EvalPdfGGXTransmission(wi, c, transmissionPdf) * abs(wi.z) * TransmissionMultiScatter(c);
         pdf += c.probSpecT * transmissionPdf;
         if (c.inside)
             return fT.xxx;
@@ -833,12 +915,13 @@ float3 OpenPBREvalPdfLocal(OpenPBRBaseParams p, OpenPBRContext c, float3 wi, out
 
     float cosH = saturate(dot(wo, h));
     float microfacet = ndf * GGXG2(wi, c.lambdaO, c.alpha) / (4.0 * wi.z * wo.z);
-    float Fd = FresnelDielectric(cosH, c.fresnelEta);
+    float Fd = FresnelDielectric(cosH, c.fresnelEta) * DielectricMultiScatter(c);
 
     if (c.inside)
         return (Fd * microfacet * wi.z).xxx;
 
-    float3 fMetal = p.specularWeight * FresnelF82Tint(cosH, p.baseWeight * p.baseColour, p.specularColour) * microfacet;
+    float3 fMetal = p.specularWeight * FresnelF82Tint(cosH, p.baseWeight * p.baseColour, p.specularColour) *
+                    MetalMultiScatter(p, c) * microfacet;
     float3 fSpecR = p.specularColour * Fd * microfacet;
 
     // Albedo scaling with the untinted albedo, since specularColour does not affect transmission.

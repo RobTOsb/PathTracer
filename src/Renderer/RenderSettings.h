@@ -66,7 +66,7 @@ struct LightSettings
 // tree with millions of moving lights while no geometry moves. Sizes are shares of the scene's bounds.
 struct LightSwarmSettings
 {
-	bool enabled = true;
+	bool enabled = false;
 	int swarmCount = 1024;
 	int lightsPerSwarm = 1024;
 	bool animate = true; // held still in the reference
@@ -339,6 +339,8 @@ struct RenderSettings
 	float subsurfaceRadiusScale = 1.0f;
 	// glTF has no diffuse roughness: the base's EON diffuse takes this fraction of the specular roughness, 0 = Lambert.
 	float diffuseRoughnessScale = 0.33f;
+	// Turquin's multiple-scattering energy compensation on the GGX lobes (MATERIAL_OVERRIDE_NO_MULTISCATTER when off).
+	bool specularMultiScatter = true;
 
 	bool rayConeTextureLod = true;
 	float textureLodBias = 0.0f;

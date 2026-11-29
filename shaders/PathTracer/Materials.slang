@@ -38,6 +38,7 @@ OpenPBRBaseParams OpenPBRDefaults()
     p.fuzzWeight = 0.0;
     p.fuzzColour = float3(1.0, 1.0, 1.0);
     p.fuzzRoughness = 0.5;
+    p.microfacetMultiScatter = (g_Frame.materialOverrides & MATERIAL_OVERRIDE_NO_MULTISCATTER) == 0;
     p.geometryThinWalled = false;
     p.geometryTangent = float3(1.0, 0.0, 0.0);
     p.geometryBitangent = float3(0.0, 1.0, 0.0);

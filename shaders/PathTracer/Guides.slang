@@ -118,7 +118,9 @@ void ReflectanceGuides(OpenPBRBaseParams p, OpenPBRContext ctx, float3 wo, inout
 
     float NdotV = dot(p.geometryNormal, wo);
     float roughness = CoatedSpecularRoughness(p);
-    g.specularAlbedo = EnvBRDFApprox2(F0, roughness * roughness, NdotV);
+    // With the BSDF's multiple-scattering compensation, metal's F0 the base colour (MetalMultiScatter).
+    g.specularAlbedo = EnvBRDFApprox2(F0, roughness * roughness, NdotV) *
+                       (1.0 + lerp(dielectricF0.xxx, saturate(baseColour), M) * ctx.msK);
     g.diffuseAlbedo = (1.0 - M) * (1.0 - p.transmissionWeight) * lerp(baseColour, p.subsurfaceColour, p.subsurfaceWeight);
     if (p.coatWeight > 0.0)
     {

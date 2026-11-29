@@ -1258,6 +1258,9 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SliderFloat("Diffuse roughness", &settings_.diffuseRoughnessScale, 0.0f, 1.0f, "%.2f");
 		ImGui::SetItemTooltip("The base's diffuse roughness (EON) as this fraction of its specular roughness, "
 							  "0 = Lambertian");
+		ImGui::Checkbox("Multiple-scattering specular", &settings_.specularMultiScatter);
+		ImGui::SetItemTooltip("Turquin's energy compensation for the GGX lobes: rough metals and glossy surfaces "
+							  "keep the light single scattering loses between microfacets instead of darkening");
 
 		ImGui::Checkbox("Ray cone texture LOD", &settings_.rayConeTextureLod);
 		ImGui::SetItemTooltip("Filters textures over each ray's cone footprint instead of always sampling the top mip");

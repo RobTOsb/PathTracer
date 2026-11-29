@@ -818,7 +818,8 @@ void PathTracerPass::AddPasses(FrameGraph &frame)
 	constants.shadowInstanceMask = settings_.blendedShadows ? 0xFFu : 0xFFu & ~static_cast<uint>(INSTANCE_MASK_BLENDED);
 	constants.blendGuides = settings_.blendGuides && scene_.HasBlendedInstances() ? 1u : 0u;
 	constants.materialOverrides = (settings_.specularMaterials ? 0u : MATERIAL_OVERRIDE_NO_SPECULAR) |
-								  (settings_.transmissiveMaterials ? 0u : MATERIAL_OVERRIDE_NO_TRANSMISSION);
+								  (settings_.transmissiveMaterials ? 0u : MATERIAL_OVERRIDE_NO_TRANSMISSION) |
+								  (settings_.specularMultiScatter ? 0u : MATERIAL_OVERRIDE_NO_MULTISCATTER);
 
 	// One pixel's angle at the render resolution. DLSS reconstructs at the output resolution, so the
 	// texture footprint shrinks by render / output width, the usual upscaler mip bias.
