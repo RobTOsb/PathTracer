@@ -5,6 +5,7 @@
 #include "PathTracerInterop.h"
 #include "Renderer/FrameGraph.h"
 #include "SceneCache.h"
+#include "Streaming/TextureStreamer.h"
 
 #include "fmtlog.h"
 #include "meshoptimizer.h"
@@ -233,6 +234,46 @@ namespace
 		return sum * (1.0f / (kSplits * kSplits));
 	}
 
+	// Every texture field of a GpuMaterial (const or not), by pointer.
+	template<typename Material>
+	auto TextureSlots(Material &material)
+	{
+		return std::array{ &material.albedoTexture,
+						   &material.roughMetalTexture,
+						   &material.normalTexture,
+						   &material.transmissionTexture,
+						   &material.emissiveTexture,
+						   &material.subsurfaceWeightTexture,
+						   &material.subsurfaceColourTexture,
+						   &material.subsurfaceRadiusTexture,
+						   &material.subsurfaceScaleTexture,
+						   &material.anisotropyTexture,
+						   &material.sheenColourTexture,
+						   &material.sheenRoughnessTexture,
+						   &material.coatWeightTexture,
+						   &material.coatRoughnessTexture,
+						   &material.coatNormalTexture,
+						   &material.specularTexture,
+						   &material.specularColourTexture };
+	}
+
+	// The bindless textures each material samples, for the texture streamer's feedback.
+	std::vector<std::vector<uint32_t>> MaterialTextures(const std::vector<GpuMaterial> &materials)
+	{
+		std::vector<std::vector<uint32_t>> textures(materials.size());
+		for (size_t m = 0; m < materials.size(); ++m)
+		{
+			for (const uint32_t *texture: TextureSlots(materials[m]))
+			{
+				if (*texture != INVALIDDESCRIPTORHANDLE)
+				{
+					textures[m].push_back(*texture);
+				}
+			}
+		}
+		return textures;
+	}
+
 	template<typename Remap>
 	void RemapTextures(std::vector<GpuMaterial> &materials, std::vector<GpuLight> &lights, const Remap &remap)
 	{
@@ -245,21 +286,7 @@ namespace
 		};
 		for (GpuMaterial &material: materials)
 		{
-			for (uint32_t *texture: { &material.albedoTexture,
-									  &material.roughMetalTexture,
-									  &material.normalTexture,
-									  &material.transmissionTexture,
-									  &material.emissiveTexture,
-									  &material.subsurfaceWeightTexture,
-									  &material.subsurfaceColourTexture,
-									  &material.subsurfaceRadiusTexture,
-									  &material.subsurfaceScaleTexture,
-									  &material.anisotropyTexture,
-									  &material.sheenColourTexture,
-									  &material.sheenRoughnessTexture,
-									  &material.coatWeightTexture,
-									  &material.coatRoughnessTexture,
-									  &material.coatNormalTexture })
+			for (uint32_t *texture: TextureSlots(material))
 			{
 				apply(*texture);
 			}
@@ -419,7 +446,8 @@ namespace
 } // namespace
 
 RenderGPUScene::RenderGPUScene(RenderContext *renderContext) :
-	renderContext_(renderContext), lightTreeBuilder_(std::make_unique<LightTreeBuilder>(renderContext))
+	renderContext_(renderContext), lightTreeBuilder_(std::make_unique<LightTreeBuilder>(renderContext)),
+	textureStreamer_(std::make_unique<TextureStreamer>(renderContext))
 {
 	std::fill(std::begin(streamBuffers_), std::end(streamBuffers_), InvalidResourceHandle);
 	std::fill(std::begin(streamBufferIndices), std::end(streamBufferIndices), InvalidResourceDescriptorIndex);
@@ -1595,11 +1623,19 @@ void RenderGPUScene::BuildGPUScene(const Scene::GLTFScene &scene, const std::fil
 		 compressMs_,
 		 uncompressedTextures_);
 
+	// The textures went up whole; once they are in the cache they stream from there like a loaded scene's.
 	if (cacheWriter_ != nullptr)
 	{
 		cacheWriter_ = nullptr;
-		WriteSceneCache(writer, materials, emitters);
+		if (WriteSceneCache(writer, materials, emitters) && writer.GetTextures().size() == textures_.size())
+		{
+			for (size_t i = 0; i < textures_.size(); ++i)
+			{
+				textureStreamer_->AdoptTexture(textures_[i], writer.GetPath(), writer.GetTextures()[i].offset);
+			}
+		}
 	}
+	textureStreamer_->SetMaterialTextures(MaterialTextures(materials));
 
 	ReleaseStaging();
 }
@@ -1671,7 +1707,7 @@ void RenderGPUScene::SerialiseTables(Archive &archive,
 	archive.Value(boundsMax_);
 }
 
-void RenderGPUScene::WriteSceneCache(SceneCacheWriter &writer,
+bool RenderGPUScene::WriteSceneCache(SceneCacheWriter &writer,
 									 const std::vector<GpuMaterial> &materials,
 									 std::vector<uint32_t> &emitters)
 {
@@ -1686,10 +1722,12 @@ void RenderGPUScene::WriteSceneCache(SceneCacheWriter &writer,
 	RemapTextures(cachedMaterials, cachedLights, [&](uint32_t descriptor) { return slotOfDescriptor.at(descriptor); });
 
 	SerialiseTables(writer, cachedMaterials, emitters, cachedLights);
-	if (writer.Finish())
+	if (!writer.Finish())
 	{
-		logi("GPUScene: wrote the scene cache '{}'", writer.GetPath().string());
+		return false;
 	}
+	logi("GPUScene: wrote the scene cache '{}'", writer.GetPath().string());
+	return true;
 }
 
 bool RenderGPUScene::ValidateTables(const std::vector<GpuMaterial> &materials, uint32_t textureCount) const
@@ -1697,23 +1735,9 @@ bool RenderGPUScene::ValidateTables(const std::vector<GpuMaterial> &materials, u
 	auto validTexture = [&](uint32_t texture) { return texture == INVALIDDESCRIPTORHANDLE || texture < textureCount; };
 	for (const GpuMaterial &material: materials)
 	{
-		for (uint32_t texture: { material.albedoTexture,
-								 material.roughMetalTexture,
-								 material.normalTexture,
-								 material.transmissionTexture,
-								 material.emissiveTexture,
-								 material.subsurfaceWeightTexture,
-								 material.subsurfaceColourTexture,
-								 material.subsurfaceRadiusTexture,
-								 material.subsurfaceScaleTexture,
-								 material.anisotropyTexture,
-								 material.sheenColourTexture,
-								 material.sheenRoughnessTexture,
-								 material.coatWeightTexture,
-								 material.coatRoughnessTexture,
-								 material.coatNormalTexture })
+		for (const uint32_t *texture: TextureSlots(material))
 		{
-			if (!validTexture(texture))
+			if (!validTexture(*texture))
 			{
 				return false;
 			}
@@ -1894,55 +1918,24 @@ bool RenderGPUScene::LoadGPUScene(const std::filesystem::path &cachePath)
 
 	UploadStreams(batch);
 
-	// The next texture is read from disk while the current one uploads.
-	std::vector<uint8_t> pixels;
-	std::vector<uint8_t> nextPixels;
-	auto readTexture = [&](uint32_t index)
-	{
-		return std::async(std::launch::async,
-						  [&reader, &nextPixels, index] { return reader.ReadTexture(index, nextPixels); });
-	};
-	std::future<bool> pendingRead;
-	if (!cachedTextures.empty())
-	{
-		pendingRead = readTexture(0);
-	}
+	// Only each texture's tail is loaded now; the rest streams in as the feedback asks for it.
 	std::vector<uint32_t> descriptorOfSlot;
 	descriptorOfSlot.reserve(cachedTextures.size());
-	for (uint32_t i = 0; i < cachedTextures.size(); ++i)
+	for (const SceneCacheTexture &cached: cachedTextures)
 	{
-		if (!pendingRead.get())
+		const ResourceHandle texture = textureStreamer_->AddTexture(cachePath, cached.offset);
+		if (texture == InvalidResourceHandle)
 		{
 			// The textures before this one are already on the GPU, so there is no falling back.
 			throw std::runtime_error("failed to read a texture from '" + cachePath.string() +
 									 "', delete it to rebuild it from the glTF");
 		}
-		pixels.swap(nextPixels);
-		if (i + 1 < cachedTextures.size())
-		{
-			pendingRead = readTexture(i + 1);
-		}
-
-		const SceneCacheTexture &cached = cachedTextures[i];
-		TextureDesc desc = {};
-		desc.width = cached.width;
-		desc.height = cached.height;
-		desc.format = cached.format;
-		desc.mipLevels = cached.mipLevels;
-		desc.debugName = "Material_Texture";
-
-		std::vector<TextureMipData> mips(cached.mipLevels);
-		uint64_t offset = 0;
-		for (uint32_t m = 0; m < mips.size(); ++m)
-		{
-			mips[m] = SceneCacheMipLayout(cached, m);
-			mips[m].pixels = pixels.data() + offset;
-			offset += SceneCacheMipBytes(cached, m);
-		}
-		descriptorOfSlot.push_back(UploadTextureMips(desc, mips, batch));
+		textures_.push_back(texture);
+		descriptorOfSlot.push_back(renderContext_->GetResourceViewInfo(texture).descriptorIndex);
 	}
 
 	RemapTextures(materials, emissiveLights_, [&](uint32_t slot) { return descriptorOfSlot[slot]; });
+	textureStreamer_->SetMaterialTextures(MaterialTextures(materials));
 	UploadMaterials(materials, batch);
 	PrepareAnimation();
 	PartitionDynamicLights(emitters);

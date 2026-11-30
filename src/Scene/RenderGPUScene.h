@@ -31,6 +31,7 @@ namespace Scene
 }
 
 class SceneCacheWriter;
+class TextureStreamer;
 
 struct MaterialGeometryFlags
 {
@@ -533,6 +534,12 @@ public:
 		return static_cast<uint32_t>(textures_.size());
 	}
 
+	// Streams the material textures from the scene cache: those it loaded, or wrote on a first import.
+	TextureStreamer &GetTextureStreamer()
+	{
+		return *textureStreamer_;
+	}
+
 	uint32_t GetOpacityMicromapCount() const
 	{
 		return opacityMicromapCount_;
@@ -615,7 +622,7 @@ private:
 						 std::vector<GpuMaterial> &materials,
 						 std::vector<uint32_t> &emitters,
 						 std::vector<GpuLight> &lights);
-	void WriteSceneCache(SceneCacheWriter &writer,
+	bool WriteSceneCache(SceneCacheWriter &writer,
 						 const std::vector<GpuMaterial> &materials,
 						 std::vector<uint32_t> &emitters);
 	// Checks the indices between the tables loaded from a cache.
@@ -810,6 +817,7 @@ private:
 	uint32_t lightCount_ = 0;
 
 	std::vector<ResourceHandle> textures_;
+	std::unique_ptr<TextureStreamer> textureStreamer_; // swaps the GPU textures behind textures_ as they stream
 	// Per GpuMaterial row; decides the geometry flags of each BLAS that uses it.
 	std::vector<MaterialGeometryFlags> materialGeometry_;
 	// Per GpuMaterial row, the roughness factor of its smoothest lobe that can make a caustic (CollectPhotonCasters),

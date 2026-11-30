@@ -18,8 +18,10 @@
 #include "Renderer/RenderPass.h"
 #include "Renderer/RenderSettings.h"
 #include "Renderer/SkyAtmospherePass.h"
+#include "Renderer/TextureFeedbackPass.h"
 #include "Renderer/TonemapPass.h"
 #include "Scene/RenderGPUScene.h"
+#include "Streaming/TextureStreamer.h"
 
 #include "fmtlog.h"
 #include "imgui.h"
@@ -74,10 +76,10 @@ static float QueryDisplayPeakNits(void *hwnd)
 }
 
 //constexpr const char *kDefaultScenePath = "h:\\AMD-GI1\\assets\\EmissiveMeshes\\EmissiveMeshes.glb";
-//constexpr const char *kDefaultScenePath = "h:\\Intelsponza\\glTF\\Intelsponza.gltf";
+constexpr const char *kDefaultScenePath = "h:\\Intelsponza\\glTF\\Intelsponza.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\gltf-research-scenes\\scenes\\crown\\gltf\\crown_extended.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\glTF-Sample-Assets\\Models\\MetalRoughSpheres\\glTF-Binary\\MetalRoughSpheres.glb";
-constexpr const char *kDefaultScenePath = "H:\\bistro_roughmetal.glb";
+//constexpr const char *kDefaultScenePath = "H:\\bistro_roughmetal.glb";
 //constexpr const char *kDefaultScenePath = "h:\\suntemple.glb";
 //constexpr const char *kDefaultScenePath = "h:\\AbandonedRoom.glb";
 //constexpr const char *kDefaultScenePath = "H:\\PathTracer\\assets\\SubsurfaceScene\\scene.gltf";
@@ -559,6 +561,9 @@ int Run(const char *scenePath)
 
 	std::vector<std::unique_ptr<RenderPass>> passes;
 	BuiltPasses built = BuildPasses(renderContext.get(), streamline, gpuScene, camera, settings, graph, passes);
+	// What the camera sees, for the texture streamer's next loads. Every render mode has it, so it is built once.
+	TextureStreamer &textureStreamer = gpuScene.GetTextureStreamer();
+	TextureFeedbackPass textureFeedback(renderContext.get(), gpuScene, textureStreamer, camera, settings);
 	RenderMode builtRenderMode = settings.renderMode;
 	DLSSMode builtMode = settings.dlssMode;
 	DLSSRayReconstructionPreset builtPreset = settings.rrPreset;
@@ -594,6 +599,13 @@ int Run(const char *scenePath)
 		const auto now = std::chrono::steady_clock::now();
 		const float deltaSeconds = std::chrono::duration<float>(now - lastTime).count();
 		lastTime = now;
+
+		// The frame loads what the feedback asked for first, then runs the logic and animation, then renders.
+		textureStreamer.Update(settings.streaming);
+		if (settings.streaming.loads + settings.streaming.evictions > 0)
+		{
+			++settings.reference.restartCount; // the reference sums the textures as they now are
+		}
 
 		// The UI first, so that the settings it changes hold still while the frame is recorded and while the graph
 		// runs the passes' callbacks.
@@ -827,6 +839,7 @@ int Run(const char *scenePath)
 		{
 			passes[i]->AddPasses(frame);
 		}
+		textureFeedback.AddPasses(frame);
 
 		if (!graph.Compile(*renderContext))
 		{

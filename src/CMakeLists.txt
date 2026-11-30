@@ -18,6 +18,9 @@ add_executable(PathTracer
     Renderer/TonemapPass.cpp
     Renderer/FilmLut.cpp
     Renderer/ImGuiPass.cpp
+    Renderer/TextureFeedbackPass.cpp
+    Streaming/DDSFile.cpp
+    Streaming/TextureStreamer.cpp
 )
 
 target_include_directories(PathTracer PRIVATE

@@ -42,11 +42,12 @@
 // 29: glTF skins (Animation::Skin, Joint, SkinnedPrimitive, VertexInfluence tables); skin joints and anchors are posed
 //     nodes.
 // 30: TRANSMISSION_TEXTURED_TINT in GpuMaterial's transmission flags (the bit was the old baked pass-through flag).
-constexpr uint32_t kSceneCacheVersion = 30;
+// 31: each texture is a DDS image (header, then its mips) that TextureStreamer streams from; specular textures remapped.
+constexpr uint32_t kSceneCacheVersion = 31;
 
 struct SceneCacheTexture
 {
-	uint64_t offset; // of mip 0 in the file
+	uint64_t offset; // of its DDS image in the file (kDDSHeaderBytes, then the mips)
 	uint32_t width;
 	uint32_t height;
 	uint32_t mipLevels;
@@ -90,6 +91,11 @@ public:
 	const std::filesystem::path &GetPath() const
 	{
 		return path_;
+	}
+
+	const std::vector<SceneCacheTexture> &GetTextures() const
+	{
+		return textures_;
 	}
 
 private:
@@ -152,8 +158,6 @@ public:
 	{
 		return textures_;
 	}
-
-	bool ReadTexture(uint32_t index, std::vector<uint8_t> &pixels);
 
 private:
 	bool ReadTableHeader(uint32_t elementSize, uint64_t &count);

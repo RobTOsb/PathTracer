@@ -261,6 +261,28 @@ struct LensFlareSettings
 	float ghostBlurOffset = 1.0f;
 };
 
+// Texture streaming (TextureStreamer): the scene's textures keep their lowest mips and stream the rest by what the
+// feedback pass sees.
+struct TextureStreamingSettings
+{
+	float budgetGB = 2.0f; // GPU memory for every streamed texture, its always-resident tail included
+	int evictFrames = 120; // a texture unseen for this many frames drops back to its tail
+	// Debug, to watch the loading: 0 = no limit, and every load jumps straight to the mip that is wanted.
+	int maxLoadsPerFrame = 0;
+	int framesBetweenLoads = 0;
+	bool oneMipPerLoad = false;
+	bool dropAll = false; // the UI sets it to drop every texture to its tail once
+
+	// What TextureStreamer::Update last did, for the UI.
+	uint32_t textureCount = 0;
+	uint32_t waitingCount = 0; // textures that want finer mips than they have
+	uint32_t loads = 0;
+	uint32_t evictions = 0;
+	float residentMB = 0.0f;
+	float readMB = 0.0f; // read from disk
+	float updateMs = 0.0f;
+};
+
 // Everything the UI can tweak; passes read it every frame.
 struct RenderSettings
 {
@@ -275,6 +297,7 @@ struct RenderSettings
 	PhotonSettings photons;
 	AtmosphereSettings atmosphere;
 	CloudSettings clouds;
+	TextureStreamingSettings streaming;
 
 	float3 skyColour = { 0.45f, 0.65f, 1.0f };
 	float skyIntensity = 1.0f;

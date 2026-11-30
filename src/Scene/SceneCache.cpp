@@ -1,5 +1,7 @@
 #include "SceneCache.h"
 
+#include "Streaming/DDSFile.h"
+
 #include "fmtlog.h"
 
 #include <algorithm>
@@ -118,6 +120,8 @@ uint32_t SceneCacheWriter::AddTexture(uint32_t width, uint32_t height, Format fo
 	texture.mipLevels = static_cast<uint32_t>(mips.size());
 	texture.format = format;
 
+	const std::vector<uint8_t> header = MakeDDSHeader(width, height, texture.mipLevels, format);
+	Write(header.data(), header.size());
 	for (uint32_t m = 0; m < mips.size(); ++m)
 	{
 		const uint64_t bytes = static_cast<uint64_t>(mips[m].rowPitch) * mips[m].rowCount;
@@ -250,7 +254,7 @@ bool SceneCacheReader::Open(const std::filesystem::path &path)
 		const bool valid = validFormat && texture.width > 0 && texture.height > 0 && texture.width <= 16384 &&
 						   texture.height <= 16384 && texture.mipLevels > 0 && texture.mipLevels <= 15 &&
 						   texture.offset >= sizeof(header) && texture.offset <= header.tableOffset &&
-						   SceneCacheTextureBytes(texture) <= header.tableOffset - texture.offset;
+						   kDDSHeaderBytes + SceneCacheTextureBytes(texture) <= header.tableOffset - texture.offset;
 		if (!valid)
 		{
 			failed_ = true;
@@ -298,12 +302,4 @@ bool SceneCacheReader::ReadTableHeader(uint32_t elementSize, uint64_t &count)
 bool SceneCacheReader::EndTables()
 {
 	return !failed_ && position_ == directoryOffset_;
-}
-
-bool SceneCacheReader::ReadTexture(uint32_t index, std::vector<uint8_t> &pixels)
-{
-	const SceneCacheTexture &texture = textures_[index];
-	pixels.resize(SceneCacheTextureBytes(texture));
-	return _fseeki64(file_, static_cast<int64_t>(texture.offset), SEEK_SET) == 0 &&
-		   fread(pixels.data(), 1, pixels.size(), file_) == pixels.size();
 }

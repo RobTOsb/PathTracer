@@ -1437,6 +1437,34 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::EndDisabled();
 	}
 
+	if (ImGui::CollapsingHeader("Texture streaming"))
+	{
+		TextureStreamingSettings &streaming = settings_.streaming;
+		ImGui::Text("%u texture(s), %.0f MB resident, %u waiting for finer mips",
+					streaming.textureCount,
+					streaming.residentMB,
+					streaming.waitingCount);
+		ImGui::Text("Last update: %u load(s), %u eviction(s), %.1f MB read in %.2f ms",
+					streaming.loads,
+					streaming.evictions,
+					streaming.readMB,
+					streaming.updateMs);
+		ImGui::SliderFloat("Budget", &streaming.budgetGB, 0.25f, 16.0f, "%.2f GB");
+		ImGui::SetItemTooltip("GPU memory for the streamed textures, their always-resident lowest mips included");
+		ImGui::SliderInt("Evict after", &streaming.evictFrames, 1, 600, "%d frames");
+		ImGui::SetItemTooltip("A texture the feedback has not seen for this long drops back to its lowest mips");
+		ImGui::SeparatorText("Debug");
+		ImGui::SliderInt("Loads per frame", &streaming.maxLoadsPerFrame, 0, 32,
+						 streaming.maxLoadsPerFrame == 0 ? "Unlimited" : "%d");
+		ImGui::SliderInt("Frames between loads", &streaming.framesBetweenLoads, 0, 120);
+		ImGui::Checkbox("One mip per load", &streaming.oneMipPerLoad);
+		ImGui::SetItemTooltip("Each load steps one mip finer instead of straight to the mip wanted");
+		if (ImGui::Button("Drop all to lowest mips"))
+		{
+			streaming.dropAll = true;
+		}
+	}
+
 	if (ImGui::CollapsingHeader("Memory", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		MemoryUI(renderContext->GetMemoryStats());
