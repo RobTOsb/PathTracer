@@ -306,6 +306,7 @@ OpenPBRBaseParams LoadMaterial(inout HitInfo hit, float coneWidth, bool anisotro
             normalVariance += specularAA.normalMapScale * NormalMapVariance(tn, material.normalScale);
         tn.y = -tn.y; // flip green channel (DirectX-style normal map convention)
         tn.xy *= material.normalScale;
+        tn.z = max(tn.z, 0.0);
         hit.Ns = normalize(hit.T * tn.x + hit.B * tn.y + hit.N * tn.z);
     }
 
@@ -328,6 +329,7 @@ OpenPBRBaseParams LoadMaterial(inout HitInfo hit, float coneWidth, bool anisotro
                 coatNormalVariance += specularAA.normalMapScale * NormalMapVariance(tn, material.coatNormalScale);
             tn.y = -tn.y;
             tn.xy *= material.coatNormalScale;
+            tn.z = max(tn.z, 0.0);
             coatNormal = normalize(hit.T * tn.x + hit.B * tn.y + hit.N * tn.z);
         }
     }

@@ -1091,6 +1091,31 @@ void ResolveBlendGuides(inout CameraState s, float3 origin)
     s.guides = g;
 }
 
+// Pixels seen through a pass-through surface whose tint is a pattern (TRANSMISSION_TEXTURED_TINT): the pattern sits
+// in the image at that surface and moves with it, while the guides' surface behind it moves by its own parallax, so
+// DLSS-RR's history, following the latter, would not match the former. Its guides take their place, with the tint the
+// camera saw through it as their diffuse albedo; a reflection it split stays with the panes (FinishGuides). Only the
+// first surface along the camera ray counts. s needs CAMERA_GUIDES, CAMERA_PANES, CAMERA_VIEW and CAMERA_DIRECTION.
+void PatternedPaneGuides(inout CameraState s, float3 origin)
+{
+    if (all(s.transmittance >= 1.0))
+        return;
+    float3 dir = s.cameraDir;
+    float tMax = s.guides.position.w == 0.0 ? FLT_MAX : s.distance * (1.0 - BLEND_GUIDE_SLACK);
+    HitPayload payload;
+    if (!TraceGuideSurface(origin, dir, 0.0, tMax, uint(INSTANCE_MASK_SOLID), payload))
+        return;
+    MaterialData material = LoadGpuMaterial(UnpackHit(payload, origin, dir).materialId);
+    if (!IsPassThrough(material) || (material.transmissionFlags & TRANSMISSION_TEXTURED_TINT) == 0)
+        return;
+    float unused;
+    PrimaryGuides g = SurfaceGuides(payload, origin, dir, float3(1.0, 1.0, 1.0), unused);
+    g.diffuseAlbedo = s.transmittance;
+    if (s.panes.luminance > 0.0)
+        g.specularAlbedo = float3(0.0, 0.0, 0.0);
+    s.guides = g;
+}
+
 // FrameConstants::guideSamples is at most this.
 static const uint GUIDE_SAMPLE_MAX = 8;
 // The extra guide samples' offsets from the jittered sample, in pixels: Halton (2, 3) less 1/2, so any first few
@@ -1296,6 +1321,8 @@ void RayGen()
 #endif
     if (g_Frame.blendGuides != 0)
         ResolveBlendGuides(camera, origin);
+    if (g_Frame.paneGuides != 0)
+        PatternedPaneGuides(camera, origin);
     PrimaryGuides guides = FinishGuides(camera, origin);
     // Only guides of the surface the camera sees in the open: not PSR's virtual ones, nor through or off glass.
     if (g_Frame.guideSamples != 0 && !guides.replaced && !guides.reflectorIsPane && all(camera.transmittance == 1.0))

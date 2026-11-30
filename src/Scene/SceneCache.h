@@ -41,7 +41,8 @@
 // 28: spot lights in RenderGPUScene::punctualLights_ (direction, cone angles).
 // 29: glTF skins (Animation::Skin, Joint, SkinnedPrimitive, VertexInfluence tables); skin joints and anchors are posed
 //     nodes.
-constexpr uint32_t kSceneCacheVersion = 29;
+// 30: TRANSMISSION_TEXTURED_TINT in GpuMaterial's transmission flags (the bit was the old baked pass-through flag).
+constexpr uint32_t kSceneCacheVersion = 30;
 
 struct SceneCacheTexture
 {

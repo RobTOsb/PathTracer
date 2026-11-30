@@ -62,6 +62,7 @@ namespace
 	constexpr ComboEntry<DLSSMode> kDLSSModes[] = {
 		{ DLSSMode::Off, "Off" },
 		{ DLSSMode::DLAA, "DLAA" },
+		{ DLSSMode::UltraQuality, "Ultra Quality" },
 		{ DLSSMode::MaxQuality, "Quality" },
 		{ DLSSMode::Balanced, "Balanced" },
 		{ DLSSMode::MaxPerformance, "Performance" },
@@ -1234,6 +1235,10 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::Checkbox("Blended guides", &settings_.blendGuides);
 		ImGui::SetItemTooltip("DLSS-RR guides mix an alpha-blended surface with what is behind it by its opacity, "
 							  "instead of showing whichever layer the camera ray took (noisy albedo on decals)");
+		ImGui::Checkbox("Patterned pane guides", &settings_.patternedPaneGuides);
+		ImGui::SetItemTooltip("Pixels seen through a thin transmissive surface tinted by a texture pattern give DLSS-RR "
+							  "that surface's depth, normal and motion vectors, with its tint as the albedo, instead of "
+							  "those of what is behind it, which then moves with the surface's motion vectors");
 		ImGui::SliderInt("Glass reflection splits", &settings_.glassReflectionSplits, 0, 4);
 		ImGui::SetItemTooltip("Smooth glass in front of the camera, thin panes or solid, whose reflection is traced as "
 							  "well as what it lets through, instead of one or the other. 0 = off");

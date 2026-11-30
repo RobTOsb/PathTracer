@@ -817,6 +817,7 @@ void PathTracerPass::AddPasses(FrameGraph &frame)
 	constants.serCoherenceHintBits = hintBits;
 	constants.shadowInstanceMask = settings_.blendedShadows ? 0xFFu : 0xFFu & ~static_cast<uint>(INSTANCE_MASK_BLENDED);
 	constants.blendGuides = settings_.blendGuides && scene_.HasBlendedInstances() ? 1u : 0u;
+	constants.paneGuides = settings_.patternedPaneGuides && scene_.HasPatternedPanes() ? 1u : 0u;
 	constants.materialOverrides = (settings_.specularMaterials ? 0u : MATERIAL_OVERRIDE_NO_SPECULAR) |
 								  (settings_.transmissiveMaterials ? 0u : MATERIAL_OVERRIDE_NO_TRANSMISSION) |
 								  (settings_.specularMultiScatter ? 0u : MATERIAL_OVERRIDE_NO_MULTISCATTER);

@@ -16,6 +16,7 @@ enum class DLSSMode : uint32_t
 {
 	Off = 0,
 	DLAA,
+	UltraQuality, // 75% of the output resolution per axis
 	MaxQuality,
 	Balanced,
 	MaxPerformance,

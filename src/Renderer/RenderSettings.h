@@ -329,6 +329,9 @@ struct RenderSettings
 	// DLSS-RR guides of blended surfaces: the layer mixed with what is behind it by opacity, deterministically,
 	// instead of whichever layer the camera ray took by chance (FrameConstants::blendGuides).
 	bool blendGuides = true;
+	// DLSS-RR guides of what is seen through a pass-through surface whose tint is a pattern: that surface's, its
+	// tint as the diffuse albedo, so the pattern moves with it (FrameConstants::paneGuides).
+	bool patternedPaneGuides = true;
 	int glassReflectionSplits = 2;
 	// Solid subsurface materials: the orders of scattering inside the object that are rendered, light
 	// straight through and one scattering event path traced, the rest from a diffusion profile. All off
@@ -436,7 +439,7 @@ struct RenderSettings
 	float reflectionResponsivityMaxRoughness = 0.25f;
 	// DLSS-RR albedo/normal/roughness guides averaged over this many extra sub-pixel camera rays, 0 = off
 	// (FrameConstants::guideSamples, at most 8).
-	int guideSamples = 2;
+	int guideSamples = 0;
 	// Set by the main loop for a frame whose view does not follow on from the last (another view chosen, the
 	// scene camera starting, stopping or looping), so DLSS drops its history.
 	bool cameraCut = false;

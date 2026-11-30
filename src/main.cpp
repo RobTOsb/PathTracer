@@ -77,7 +77,7 @@ static float QueryDisplayPeakNits(void *hwnd)
 //constexpr const char *kDefaultScenePath = "h:\\Intelsponza\\glTF\\Intelsponza.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\gltf-research-scenes\\scenes\\crown\\gltf\\crown_extended.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\glTF-Sample-Assets\\Models\\MetalRoughSpheres\\glTF-Binary\\MetalRoughSpheres.glb";
-//constexpr const char *kDefaultScenePath = "H:\\bistro_roughmetal.glb";
+constexpr const char *kDefaultScenePath = "H:\\bistro_roughmetal.glb";
 //constexpr const char *kDefaultScenePath = "h:\\suntemple.glb";
 //constexpr const char *kDefaultScenePath = "h:\\AbandonedRoom.glb";
 //constexpr const char *kDefaultScenePath = "H:\\PathTracer\\assets\\SubsurfaceScene\\scene.gltf";
@@ -91,7 +91,8 @@ static float QueryDisplayPeakNits(void *hwnd)
 //constexpr const char *kDefaultScenePath = "h:\\AncientCathedral.glb";
 //constexpr const char *kDefaultScenePath = "h:\\DarkFantasyChurch.glb";
 //constexpr const char *kDefaultScenePath = "h:\\SubwayStation.glb";
-constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor.gltf";
+//constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor.gltf";
+//constexpr const char *kDefaultScenePath = "h:\\DirtyGlass.glb";
 //constexpr const char *kDefaultScenePath = "H:\\PineForest\\PineForest.gltf";
 
 constexpr uint kFramesInFlight = 2;
@@ -803,12 +804,7 @@ int Run(const char *scenePath)
 				 settings.mergeInstances ? "with" : "without",
 				 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 		}
-		// The frame as a graph. The passes' AddPasses do the CPU work and declare the GPU work, which the graph
-		// schedules, places the barriers and queue syncs between and runs. With async compute, the sky and clouds go on
-		// the compute queue while the graphics queue updates the TLAS and builds the light tree, which share nothing
-		// with them, so the two overlap; a submit then hands the sky to graphics, where the path tracer, the denoiser
-		// and the rest run. Without, everything is on graphics. A section can't use a resource on both queues, even
-		// only to read it, so nothing that reads the scene or sky can overlap the path tracer.
+
 		graph.Reset();
 		FrameGraph frame(graph, *renderContext);
 		frame.backBuffer = frame.ImportTexture(renderContext->GetCurrentBackBufferHandle(), "BackBuffer");
@@ -826,10 +822,12 @@ int Run(const char *scenePath)
 		{
 			graph.Submit();
 		}
+		
 		for (size_t i = built.onAsyncCompute; i < passes.size(); ++i)
 		{
 			passes[i]->AddPasses(frame);
 		}
+
 		if (!graph.Compile(*renderContext))
 		{
 			throw std::runtime_error("Render graph: " + graph.GetError());

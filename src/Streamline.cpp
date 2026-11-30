@@ -13,6 +13,7 @@
 #include <sl_reflex.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -57,6 +58,10 @@ namespace
 		{
 			case DLSSMode::DLAA:
 				return sl::DLSSMode::eDLAA;
+			case DLSSMode::UltraQuality:
+				// DLSS-RR has no Ultra Quality (its optimal settings fail for it), so it runs as Quality at a render
+				// size of our own, see GetOptimalRenderSize.
+				return sl::DLSSMode::eMaxQuality;
 			case DLSSMode::MaxQuality:
 				return sl::DLSSMode::eMaxQuality;
 			case DLSSMode::Balanced:
@@ -157,7 +162,12 @@ bool Streamline::Initialise()
 	static const sl::Feature kFeatures[] = { sl::kFeatureDLSS_RR, sl::kFeatureDLSS_G, sl::kFeatureReflex };
 	sl::Preferences preferences{};
 	preferences.showConsole = false;
+#ifdef _DEBUG
 	preferences.logLevel = sl::LogLevel::eDefault;
+#else
+	// Streamline is chatty at startup; only debug builds want it.
+	preferences.logLevel = sl::LogLevel::eOff;
+#endif
 	preferences.logMessageCallback = LogMessage;
 	preferences.featuresToLoad = kFeatures;
 	preferences.numFeaturesToLoad = static_cast<uint32_t>(std::size(kFeatures));
@@ -271,6 +281,32 @@ bool Streamline::GetOptimalRenderSize(
 	}
 	renderWidth = settings.optimalRenderWidth;
 	renderHeight = settings.optimalRenderHeight;
+	if (mode == DLSSMode::UltraQuality)
+	{
+		// Exactly 75% rather than the optimal size DLSS suggests, kept within the range it accepts.
+		const auto scale = [](uint32_t output, uint32_t min, uint32_t max)
+		{
+			uint32_t size = std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(output) * 0.75)));
+			if (min != 0)
+			{
+				size = std::max(size, min);
+			}
+			if (max != 0)
+			{
+				size = std::min(size, max);
+			}
+			return size;
+		};
+		renderWidth = scale(outputWidth, settings.renderWidthMin, settings.renderWidthMax);
+		renderHeight = scale(outputHeight, settings.renderHeightMin, settings.renderHeightMax);
+		logi("Streamline: DLSS-RR Ultra Quality {}x{} (supported {}x{} to {}x{})",
+			 renderWidth,
+			 renderHeight,
+			 settings.renderWidthMin,
+			 settings.renderHeightMin,
+			 settings.renderWidthMax,
+			 settings.renderHeightMax);
+	}
 	return true;
 }
 

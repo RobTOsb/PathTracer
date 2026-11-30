@@ -261,6 +261,12 @@ public:
 		return hasBlendedInstances_;
 	}
 
+	// Some material is a pass-through surface whose tint is a pattern (TRANSMISSION_TEXTURED_TINT).
+	bool HasPatternedPanes() const
+	{
+		return hasPatternedPanes_;
+	}
+
 	// Some primitive has opacity micromaps and the device can trace them.
 	bool HasOpacityMicromaps() const
 	{
@@ -852,6 +858,7 @@ private:
 	};
 	std::vector<FrameTLASes> frameTlases_; // empty without instanced geometry
 	bool hasBlendedInstances_ = false; // some TLAS instance is INSTANCE_MASK_BLENDED
+	bool hasPatternedPanes_ = false; // some material is a pass-through surface with TRANSMISSION_TEXTURED_TINT
 	uint32_t tlasFrame_ = 0; // the set the current frame traces
 	uint32_t tlasFramesUpdated_ = 0; // frames UpdateAccelerationStructures has picked a set for, up to 2
 

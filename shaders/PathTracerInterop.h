@@ -222,7 +222,11 @@ struct FrameConstants
 	uint lightTreeLightBlas;
 	uint lightTreeBlasLeafSize;
 	uint lightTreeTlasEntryOffset;
-	uint2 padLightTree;
+	// DLSS_RR: pixels seen through a pass-through surface whose tint is a pattern (TRANSMISSION_TEXTURED_TINT)
+	// take the guides of that surface, its tint as the diffuse albedo, rather than those of what is behind it
+	// (PatternedPaneGuides). 0 = off, or the scene has no such material.
+	uint paneGuides;
+	uint padLightTree;
 };
 
 // Lens flare after Hullin et al., "Physically-Based Real-Time Lens Flare Rendering" (SIGGRAPH 2011). FlareRayGen
@@ -405,9 +409,13 @@ enum GpuTransmissionFlags
 	// Material::IsThinWalled (EXT_materials_thin_wall): both sides are outside, light crosses without
 	// refracting and without entering a medium. Its transmission, at any roughness, is a delta lobe
 	// straight through, so a transmissive one is a pass-through surface (IsPassThroughMaterial): shadow
-	// rays pass it in ShadowAnyHit, tinted, and its geometry is non-opaque in the BLAS. Bit 2 was the
-	// baked pass-through flag of older scene caches, which nothing reads.
+	// rays pass it in ShadowAnyHit, tinted, and its geometry is non-opaque in the BLAS.
 	TRANSMISSION_THIN_WALLED = 1,
+	// A pass-through material whose base colour texture, the tint of what it lets through, is a pattern rather
+	// than a flat colour (HasColourPattern in RenderGPUScene.cpp), so the pattern moves with the pane, not with
+	// what is seen through it (FrameConstants::paneGuides). Scene caches before version 30 used this bit for the
+	// baked pass-through flag.
+	TRANSMISSION_TEXTURED_TINT = 2,
 };
 
 // A glTF material as the CPU builds it and the shaders read it, unpacked from its GpuMaterial row.
