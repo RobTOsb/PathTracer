@@ -12,14 +12,58 @@
 
 namespace
 {
-	constexpr uint64_t kMaxBatchBytes = 256ull << 20; // staging memory an upload batch may hold
+	constexpr uint64_t kMaxBatchBytes = 256ull << 20; // staging memory a load-time upload batch may hold
+	constexpr uint64_t kMaxBytesInFlight = 64ull << 20; // queued for the loader: more would leave its order stale
 	constexpr double kMegabyte = 1024.0 * 1024.0;
+
+	// The texture holding mips [mip, last] of an image.
+	TextureDesc MipChainDesc(const DDSImage &image, uint32_t mip)
+	{
+		TextureDesc desc = {};
+		desc.width = std::max(image.width >> mip, 1u);
+		desc.height = std::max(image.height >> mip, 1u);
+		desc.mipLevels = image.MipCount() - mip;
+		desc.format = image.format;
+		desc.debugName = "Material_Texture";
+		return desc;
+	}
+
+	// Reads mips [mip, last] of the image offset bytes into file, which lie together, and points mips at them.
+	bool ReadMips(FILE *file,
+				  uint64_t offset,
+				  const DDSImage &image,
+				  uint32_t mip,
+				  std::vector<uint8_t> &pixels,
+				  std::vector<TextureMipData> &mips)
+	{
+		pixels.resize(image.mipOffsets.back() - image.mipOffsets[mip]);
+		if (_fseeki64(file, static_cast<int64_t>(offset + image.mipOffsets[mip]), SEEK_SET) != 0 ||
+			fread(pixels.data(), 1, pixels.size(), file) != pixels.size())
+		{
+			return false;
+		}
+		mips.assign(image.mips.begin() + mip, image.mips.end());
+		for (uint32_t m = 0; m < mips.size(); ++m)
+		{
+			mips[m].pixels = pixels.data() + (image.mipOffsets[mip + m] - image.mipOffsets[mip]);
+		}
+		return true;
+	}
 } // namespace
 
 TextureStreamer::TextureStreamer(RenderContext *renderContext) : rc_(renderContext) {}
 
 TextureStreamer::~TextureStreamer()
 {
+	if (loader_.joinable())
+	{
+		{
+			std::lock_guard lock(mutex_);
+			quit_ = true;
+		}
+		wake_.notify_one();
+		loader_.join();
+	}
 	FlushUploads();
 	for (const Retired &retired: retired_)
 	{
@@ -84,12 +128,7 @@ bool TextureStreamer::Register(Texture &texture, const std::filesystem::path &fi
 	}
 	for (uint32_t m = 0; m <= texture.tailMip; ++m)
 	{
-		TextureDesc desc = {};
-		desc.width = std::max(image.width >> m, 1u);
-		desc.height = std::max(image.height >> m, 1u);
-		desc.mipLevels = image.MipCount() - m;
-		desc.format = image.format;
-		texture.gpuBytes.push_back(rc_->GetTextureAllocationInfo(desc).sizeInBytes);
+		texture.gpuBytes.push_back(rc_->GetTextureAllocationInfo(MipChainDesc(image, m)).sizeInBytes);
 	}
 	// Never less for more mips, whatever the alignment, so the differences below stay positive.
 	for (uint32_t m = texture.tailMip; m > 0; --m)
@@ -106,13 +145,29 @@ ResourceHandle TextureStreamer::AddTexture(const std::filesystem::path &file, ui
 	{
 		return InvalidResourceHandle;
 	}
-	texture.residentMip = texture.image.MipCount(); // none yet
-	textures_.push_back(std::move(texture));
-	Stream(static_cast<uint32_t>(textures_.size() - 1), textures_.back().tailMip);
-	if (textures_.back().handle == InvalidResourceHandle)
+	std::vector<uint8_t> pixels;
+	std::vector<TextureMipData> mips;
+	if (!ReadMips(files_[texture.file], offset, texture.image, texture.tailMip, pixels, mips))
 	{
-		textures_.pop_back();
+		logw("TextureStreamer: failed to read mips from '{}'", file.string());
 		return InvalidResourceHandle;
+	}
+
+	// The tails upload in batches as the scene loads, ahead of the loader thread.
+	if (batch_ == InvalidUploadBatchHandle)
+	{
+		batch_ = rc_->BeginUpload();
+	}
+	texture.handle = rc_->CreateTexture(MipChainDesc(texture.image, texture.tailMip),
+										ResourceViewType::ShaderResource,
+										mips,
+										batch_);
+	SetResident(texture, texture.tailMip);
+	textures_.push_back(std::move(texture));
+	batchBytes_ += pixels.size();
+	if (batchBytes_ >= kMaxBatchBytes)
+	{
+		FlushUploads();
 	}
 	return textures_.back().handle;
 }
@@ -125,8 +180,7 @@ void TextureStreamer::AdoptTexture(ResourceHandle handle, const std::filesystem:
 		return;
 	}
 	texture.handle = handle;
-	texture.bytes = texture.gpuBytes[0];
-	residentBytes_ += texture.bytes;
+	SetResident(texture, 0);
 	textures_.push_back(std::move(texture));
 }
 
@@ -174,6 +228,8 @@ void TextureStreamer::SetMaterialTextures(const std::vector<std::vector<uint32_t
 	{
 		readback.buffer = rc_->CreateReadbackBuffer(desc);
 	}
+
+	loader_ = std::thread(&TextureStreamer::LoaderMain, this);
 }
 
 ResourceHandle TextureStreamer::BeginReadback()
@@ -207,9 +263,11 @@ void TextureStreamer::Update(TextureStreamingSettings &settings)
 					  return done;
 				  });
 
+	SwapFinished();
 	ReadFeedback();
 
-	// Unseen for evictFrames, or all of them on request: forgotten, and back to the tail.
+	// Unseen for evictFrames, or all of them on request: forgotten, and back to the tail. A drop lasts until no job is
+	// left to finish, so the loads it overtook are dropped too.
 	const uint64_t evictFrames = static_cast<uint64_t>(std::max(settings.evictFrames, 0));
 	for (uint32_t i = 0; i < textures_.size(); ++i)
 	{
@@ -219,21 +277,21 @@ void TextureStreamer::Update(TextureStreamingSettings &settings)
 			continue;
 		}
 		texture.finest[0] = texture.finest[1] = kUnseen;
-		if (texture.residentMip < texture.tailMip)
+		if (!texture.busy && texture.residentMip < texture.tailMip)
 		{
-			Stream(i, texture.tailMip);
+			Queue(i, texture.tailMip);
 		}
 	}
-	settings.dropAll = false;
+	settings.dropAll = settings.dropAll && jobsInFlight_ > 0;
 
 	// Back under the budget if it shrank, or the textures started out whole, as far as they can give.
 	MakeRoom(0, UINT32_MAX, true);
 	Load(settings);
-	FlushUploads();
 
 	settings.textureCount = static_cast<uint32_t>(textures_.size());
 	settings.waitingCount = static_cast<uint32_t>(
 			std::count_if(textures_.begin(), textures_.end(), [&](const Texture &t) { return Wanted(t) < t.residentMip; }));
+	settings.loadingCount = jobsInFlight_;
 	settings.loads = loads_;
 	settings.evictions = evictions_;
 	settings.residentMB = static_cast<float>(residentBytes_ / kMegabyte);
@@ -329,7 +387,7 @@ void TextureStreamer::Load(const TextureStreamingSettings &settings)
 	std::vector<uint32_t> order;
 	for (uint32_t i = 0; i < textures_.size(); ++i)
 	{
-		if (Wanted(textures_[i]) < textures_[i].residentMip)
+		if (!textures_[i].busy && Wanted(textures_[i]) < textures_[i].residentMip)
 		{
 			order.push_back(i);
 		}
@@ -346,9 +404,11 @@ void TextureStreamer::Load(const TextureStreamingSettings &settings)
 			  });
 
 	const uint32_t maxLoads = settings.maxLoadsPerFrame > 0 ? static_cast<uint32_t>(settings.maxLoadsPerFrame) : UINT32_MAX;
+	uint32_t queued = 0;
 	for (uint32_t i: order)
 	{
-		if (loads_ >= maxLoads)
+		// A short queue keeps up with the feedback as the view moves.
+		if (queued >= maxLoads || bytesInFlight_ >= kMaxBytesInFlight)
 		{
 			break;
 		}
@@ -363,9 +423,10 @@ void TextureStreamer::Load(const TextureStreamingSettings &settings)
 		{
 			break; // out of budget: the rest wait until something is evicted
 		}
-		Stream(i, mip);
+		Queue(i, mip);
+		++queued;
 	}
-	if (loads_ > 0)
+	if (queued > 0)
 	{
 		lastLoadFrame_ = frame_;
 	}
@@ -384,7 +445,7 @@ bool TextureStreamer::MakeRoom(uint64_t bytes, uint32_t keep, bool partial)
 	{
 		const Texture &texture = textures_[i];
 		const uint32_t mip = EvictMip(texture);
-		if (i != keep && mip > texture.residentMip)
+		if (i != keep && !texture.busy && mip > texture.residentMip)
 		{
 			victims.push_back(i);
 			freeable += texture.bytes - texture.gpuBytes[mip];
@@ -405,88 +466,110 @@ bool TextureStreamer::MakeRoom(uint64_t bytes, uint32_t keep, bool partial)
 		{
 			break;
 		}
-		Stream(i, EvictMip(textures_[i]));
+		Queue(i, EvictMip(textures_[i]));
 	}
 	return residentBytes_ + bytes <= budget_;
 }
 
-void TextureStreamer::Stream(uint32_t index, uint32_t mip)
+void TextureStreamer::SetResident(Texture &texture, uint32_t mip)
 {
-	// Mips [mip, last] are contiguous in the file, so one read.
-	Texture &texture = textures_[index];
-	const DDSImage &image = texture.image;
-	std::vector<uint8_t> pixels(image.mipOffsets.back() - image.mipOffsets[mip]);
-	FILE *file = files_[texture.file];
-	if (_fseeki64(file, static_cast<int64_t>(texture.offset + image.mipOffsets[mip]), SEEK_SET) != 0 ||
-		fread(pixels.data(), 1, pixels.size(), file) != pixels.size())
-	{
-		logw("TextureStreamer: failed to read mips from '{}'", filePaths_[texture.file].string());
-		return;
-	}
-
-	TextureDesc desc = {};
-	desc.width = std::max(image.width >> mip, 1u);
-	desc.height = std::max(image.height >> mip, 1u);
-	desc.mipLevels = image.MipCount() - mip;
-	desc.format = image.format;
-	desc.debugName = "Material_Texture";
-	std::vector<TextureMipData> mips(image.mips.begin() + mip, image.mips.end());
-	for (uint32_t m = 0; m < mips.size(); ++m)
-	{
-		mips[m].pixels = pixels.data() + (image.mipOffsets[mip + m] - image.mipOffsets[mip]);
-	}
-
-	// The pixels go into a staging buffer here; the GPU texture is swapped in behind the handle at the flush.
-	if (batch_ == InvalidUploadBatchHandle)
-	{
-		batch_ = rc_->BeginUpload();
-	}
-	const ResourceHandle fresh = rc_->CreateTexture(desc, ResourceViewType::ShaderResource, mips, batch_);
-	if (texture.handle == InvalidResourceHandle)
-	{
-		texture.handle = fresh;
-	}
-	else
-	{
-		swaps_.emplace_back(index, fresh);
-	}
-
-	if (mip < texture.residentMip)
-	{
-		++loads_;
-	}
-	else
-	{
-		++evictions_;
-	}
 	residentBytes_ = residentBytes_ - texture.bytes + texture.gpuBytes[mip];
 	texture.bytes = texture.gpuBytes[mip];
 	texture.residentMip = mip;
-	readBytes_ += pixels.size();
-	batchBytes_ += pixels.size();
-	if (batchBytes_ >= kMaxBatchBytes)
+}
+
+void TextureStreamer::Queue(uint32_t index, uint32_t mip)
+{
+	Texture &texture = textures_[index];
+	const Job job = { index, mip, texture.residentMip, texture.image.mipOffsets.back() - texture.image.mipOffsets[mip] };
+	texture.busy = true;
+	SetResident(texture, mip); // the budget counts it as done from now on
+	++jobsInFlight_;
+	bytesInFlight_ += job.readBytes;
 	{
-		FlushUploads();
+		std::lock_guard lock(mutex_);
+		jobs_.push_back(job);
+	}
+	wake_.notify_one();
+}
+
+void TextureStreamer::SwapFinished()
+{
+	std::vector<Finished> finished;
+	{
+		std::lock_guard lock(mutex_);
+		finished.swap(finished_);
+	}
+
+	// Frames already submitted still read the old textures through their own copies of the descriptors.
+	const QueueSyncPoint graphics = rc_->GetLastSyncPoint(QueueType::Graphics);
+	const QueueSyncPoint compute = rc_->GetLastSyncPoint(QueueType::Compute);
+	for (Finished &done: finished)
+	{
+		const Job &job = done.job;
+		Texture &texture = textures_[job.texture];
+		texture.busy = false;
+		--jobsInFlight_;
+		bytesInFlight_ -= job.readBytes;
+		if (!done.texture)
+		{
+			SetResident(texture, job.previousMip); // it still has what it had
+			continue;
+		}
+		const ResourceHandle fresh = rc_->AttachTexture(std::move(done.texture), ResourceViewType::ShaderResource);
+		rc_->SwapTextures(texture.handle, fresh);
+		retired_.push_back({ fresh, graphics, compute });
+		++(job.mip < job.previousMip ? loads_ : evictions_);
+		readBytes_ += job.readBytes;
+	}
+}
+
+void TextureStreamer::LoaderMain()
+{
+	std::vector<uint8_t> pixels;
+	std::vector<TextureMipData> mips;
+	std::unique_lock lock(mutex_);
+	while (true)
+	{
+		wake_.wait(lock, [&] { return quit_ || !jobs_.empty(); });
+		if (quit_)
+		{
+			return;
+		}
+		const Job job = jobs_.front();
+		jobs_.pop_front();
+		lock.unlock();
+
+		// The read, the texture and its upload all happen here; the main thread only swaps it in.
+		Finished done = { job, nullptr };
+		const Texture &texture = textures_[job.texture];
+		if (!ReadMips(files_[texture.file], texture.offset, texture.image, job.mip, pixels, mips))
+		{
+			logw("TextureStreamer: failed to read mips from '{}'", filePaths_[texture.file].string());
+		}
+		else
+		{
+			try
+			{
+				done.texture = rc_->CreateDetachedTexture(MipChainDesc(texture.image, job.mip), mips);
+			}
+			catch (const std::exception &e)
+			{
+				logw("TextureStreamer: failed to make a texture: {}", e.what());
+			}
+		}
+
+		lock.lock();
+		finished_.push_back(std::move(done));
 	}
 }
 
 void TextureStreamer::FlushUploads()
 {
-	if (batch_ == InvalidUploadBatchHandle)
+	if (batch_ != InvalidUploadBatchHandle)
 	{
-		return;
+		rc_->EndUpload(batch_); // waits for the copy queue
+		batch_ = InvalidUploadBatchHandle;
+		batchBytes_ = 0;
 	}
-	rc_->EndUpload(batch_); // waits for the copy queue
-	batch_ = InvalidUploadBatchHandle;
-	batchBytes_ = 0;
-
-	// Frames already submitted still read the old textures through their own copies of the descriptors.
-	const QueueSyncPoint graphics = rc_->GetLastSyncPoint(QueueType::Graphics);
-	const QueueSyncPoint compute = rc_->GetLastSyncPoint(QueueType::Compute);
-	for (const auto &[index, fresh]: swaps_)
-	{
-		rc_->SwapTextures(textures_[index].handle, fresh);
-		retired_.push_back({ fresh, graphics, compute });
-	}
-	swaps_.clear();
 }

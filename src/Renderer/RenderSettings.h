@@ -268,7 +268,7 @@ struct TextureStreamingSettings
 	float budgetGB = 2.0f; // GPU memory for every streamed texture, its always-resident tail included
 	int evictFrames = 120; // a texture unseen for this many frames drops back to its tail
 	// Debug, to watch the loading: 0 = no limit, and every load jumps straight to the mip that is wanted.
-	int maxLoadsPerFrame = 0;
+	int maxLoadsPerFrame = 0; // handed to the loader thread
 	int framesBetweenLoads = 0;
 	bool oneMipPerLoad = false;
 	bool dropAll = false; // the UI sets it to drop every texture to its tail once
@@ -276,11 +276,12 @@ struct TextureStreamingSettings
 	// What TextureStreamer::Update last did, for the UI.
 	uint32_t textureCount = 0;
 	uint32_t waitingCount = 0; // textures that want finer mips than they have
-	uint32_t loads = 0;
+	uint32_t loadingCount = 0; // loads and evictions on the loader thread
+	uint32_t loads = 0; // swapped in this frame
 	uint32_t evictions = 0;
 	float residentMB = 0.0f;
-	float readMB = 0.0f; // read from disk
-	float updateMs = 0.0f;
+	float readMB = 0.0f; // read from disk by the loads and evictions swapped in
+	float updateMs = 0.0f; // on the main thread
 };
 
 // Everything the UI can tweak; passes read it every frame.

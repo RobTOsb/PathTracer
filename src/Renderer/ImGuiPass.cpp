@@ -1440,11 +1440,12 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 	if (ImGui::CollapsingHeader("Texture streaming"))
 	{
 		TextureStreamingSettings &streaming = settings_.streaming;
-		ImGui::Text("%u texture(s), %.0f MB resident, %u waiting for finer mips",
+		ImGui::Text("%u texture(s), %.0f MB resident, %u waiting for finer mips, %u loading",
 					streaming.textureCount,
 					streaming.residentMB,
-					streaming.waitingCount);
-		ImGui::Text("Last update: %u load(s), %u eviction(s), %.1f MB read in %.2f ms",
+					streaming.waitingCount,
+					streaming.loadingCount);
+		ImGui::Text("Last frame: %u load(s), %u eviction(s) swapped in, %.1f MB read; update %.2f ms",
 					streaming.loads,
 					streaming.evictions,
 					streaming.readMB,
