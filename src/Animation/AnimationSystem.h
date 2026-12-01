@@ -91,6 +91,12 @@ namespace Animation
 		float duration_ = 0.0f;
 		// Per node, whether the instance it places is drawn skinned, so the skin places it instead.
 		std::vector<uint8_t> placesSkinnedInstance_;
+		std::vector<uint32_t> placingNodes_; // the nodes that place an instance themselves, in node order
+		std::vector<uint8_t> nodeAnimated_; // per node, whether a channel animates it
+		std::vector<uint32_t> animatedNodes_; // the nodes channels animate
+		// The nodes grouped by depth in the hierarchy, depth d at [depthStarts_[d], depthStarts_[d + 1]).
+		std::vector<uint32_t> nodesByDepth_;
+		std::vector<uint32_t> depthStarts_;
 
 		Pose pose_;
 		std::vector<LocalPose> localPoses_;

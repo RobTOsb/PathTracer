@@ -345,6 +345,10 @@ struct RenderSettings
 	// Static primitives placed together (the same world matrix, the parts of one plant) as one TLAS instance
 	// of a multi-geometry BLAS (RenderGPUScene::SetMergeInstances). Changing it rebuilds every BLAS and TLAS.
 	bool mergeInstances = true;
+	// Partitioned TLASes where the device has them (RenderGPUScene::SetPartitionedTLAS): a new pose rebuilds only the
+	// moving instances' partitions, written on the GPU. Off, or without support: ordinary TLASes rebuilt whole.
+	// Changing it rebuilds every BLAS and TLAS.
+	bool partitionedTlas = true;
 	bool specularMaterials = true;
 	bool transmissiveMaterials = true;
 	// Blended (ALPHA_MODE_BLEND) surfaces block shadow rays, by chance at their alpha. Off suits decals, which

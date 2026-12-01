@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <execution>
+#include <numeric>
 
 namespace Animation
 {
@@ -45,6 +47,26 @@ namespace Animation
 		{
 			return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 		}
+
+		// Calls work(begin, end) over [0, count) in tasks of up to grain items, in parallel when there is more than
+		// one task: a scene may animate millions of nodes.
+		template <typename Work>
+		void ParallelRanges(size_t count, size_t grain, const Work &work)
+		{
+			if (count <= grain)
+			{
+				work(size_t{ 0 }, count);
+				return;
+			}
+			std::vector<size_t> tasks((count + grain - 1) / grain);
+			std::iota(tasks.begin(), tasks.end(), size_t{ 0 });
+			std::for_each(std::execution::par,
+						  tasks.begin(),
+						  tasks.end(),
+						  [&](size_t task) { work(task * grain, std::min(count, (task + 1) * grain)); });
+		}
+
+		constexpr size_t kNodesPerTask = 16384;
 	} // namespace
 
 	void AnimationSystem::Reset(const AnimationData &data)
@@ -70,10 +92,50 @@ namespace Animation
 			skinnedInstance[primitive.instance] = 1;
 		}
 		placesSkinnedInstance_.assign(data_.nodes.size(), 0);
+		placingNodes_.clear();
 		for (size_t i = 0; i < data_.nodes.size(); ++i)
 		{
 			const uint32_t instance = data_.nodes[i].instance;
 			placesSkinnedInstance_[i] = instance < skinnedInstance.size() && skinnedInstance[instance];
+			if (instance != kNone && !placesSkinnedInstance_[i])
+			{
+				placingNodes_.push_back(static_cast<uint32_t>(i));
+			}
+		}
+
+		// The nodes the channels animate, whose local transforms are composed from their parts at each pose.
+		nodeAnimated_.assign(data_.nodes.size(), 0);
+		animatedNodes_.clear();
+		for (const Channel &channel: data_.channels)
+		{
+			if (!nodeAnimated_[channel.node])
+			{
+				nodeAnimated_[channel.node] = 1;
+				animatedNodes_.push_back(channel.node);
+			}
+		}
+
+		// The nodes by depth, so that each depth can be posed in parallel once the one above is. Parents come first
+		// in the table, so a node's depth is known before its children's.
+		std::vector<uint32_t> depth(data_.nodes.size(), 0);
+		uint32_t deepest = 0;
+		for (size_t i = 0; i < data_.nodes.size(); ++i)
+		{
+			const uint32_t parent = data_.nodes[i].parent;
+			depth[i] = parent == kNone ? 0 : depth[parent] + 1;
+			deepest = std::max(deepest, depth[i]);
+		}
+		depthStarts_.assign(data_.nodes.empty() ? 1 : deepest + 2, 0);
+		for (uint32_t d: depth)
+		{
+			++depthStarts_[d + 1];
+		}
+		std::partial_sum(depthStarts_.begin(), depthStarts_.end(), depthStarts_.begin());
+		nodesByDepth_.resize(data_.nodes.size());
+		std::vector<uint32_t> next(depthStarts_.begin(), depthStarts_.end() - 1);
+		for (size_t i = 0; i < data_.nodes.size(); ++i)
+		{
+			nodesByDepth_[next[depth[i]]++] = static_cast<uint32_t>(i);
 		}
 	}
 
@@ -92,7 +154,8 @@ namespace Animation
 
 	void AnimationSystem::PoseNodes(float time)
 	{
-		for (size_t i = 0; i < data_.nodes.size(); ++i)
+		// Only the animated nodes' parts are read, and each channel replaces only some of them.
+		for (uint32_t i: animatedNodes_)
 		{
 			const Node &node = data_.nodes[i];
 			LocalPose &pose = localPoses_[i];
@@ -119,34 +182,48 @@ namespace Animation
 			pose.animated = true;
 		}
 
-		// Parents come first, so their world matrices are ready for their children.
+		// Depth by depth, so that the parents' world matrices are ready for their children.
 		pose_.nodeWorlds.resize(data_.nodes.size());
-		for (size_t i = 0; i < data_.nodes.size(); ++i)
+		for (size_t d = 0; d + 1 < depthStarts_.size(); ++d)
 		{
-			const Node &node = data_.nodes[i];
-			const LocalPose &pose = localPoses_[i];
-			float composed[12];
-			if (pose.animated)
-			{
-				Scene::ComposeTRS(pose.translation, pose.rotation, pose.scale, composed);
-			}
-			const float *local = pose.animated ? composed : node.localMatrix;
-			const float *parent = node.parent == kNone ? node.parentMatrix : pose_.nodeWorlds[node.parent].data();
-			Scene::ComposeAffine(local, parent, pose_.nodeWorlds[i].data());
+			const uint32_t *level = nodesByDepth_.data() + depthStarts_[d];
+			ParallelRanges(depthStarts_[d + 1] - depthStarts_[d],
+						   kNodesPerTask,
+						   [&](size_t begin, size_t end)
+						   {
+							   for (size_t k = begin; k < end; ++k)
+							   {
+								   const uint32_t i = level[k];
+								   const Node &node = data_.nodes[i];
+								   float composed[12];
+								   const bool animated = nodeAnimated_[i] != 0;
+								   if (animated)
+								   {
+									   const LocalPose &pose = localPoses_[i];
+									   Scene::ComposeTRS(pose.translation, pose.rotation, pose.scale, composed);
+								   }
+								   const float *local = animated ? composed : node.localMatrix;
+								   const float *parent = node.parent == kNone ? node.parentMatrix
+																			  : pose_.nodeWorlds[node.parent].data();
+								   Scene::ComposeAffine(local, parent, pose_.nodeWorlds[i].data());
+							   }
+						   });
 		}
 	}
 
 	void AnimationSystem::PlaceInstances()
 	{
-		pose_.instances.clear();
-		for (size_t i = 0; i < data_.nodes.size(); ++i)
-		{
-			const uint32_t instance = data_.nodes[i].instance;
-			if (instance != kNone && !placesSkinnedInstance_[i])
-			{
-				pose_.instances.push_back({ instance, pose_.nodeWorlds[i] });
-			}
-		}
+		pose_.instances.resize(placingNodes_.size());
+		ParallelRanges(placingNodes_.size(),
+					   kNodesPerTask,
+					   [&](size_t begin, size_t end)
+					   {
+						   for (size_t k = begin; k < end; ++k)
+						   {
+							   const uint32_t i = placingNodes_[k];
+							   pose_.instances[k] = { data_.nodes[i].instance, pose_.nodeWorlds[i] };
+						   }
+					   });
 		// A skinned mesh ignores its node's transform: its vertices are in the anchor's space, so the anchor places it.
 		uint32_t placed = kNone;
 		for (const SkinnedPrimitive &primitive: data_.skinnedPrimitives)

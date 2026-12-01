@@ -2,6 +2,7 @@
 
 #include "GLTFScene.h"
 #include "LightTreeBuilder.h"
+#include "PartitionedTLASInterop.h"
 #include "PathTracerInterop.h"
 #include "Renderer/FrameGraph.h"
 #include "SceneCache.h"
@@ -93,6 +94,72 @@ namespace
 			   m[2] * (m[4] * m[9] - m[5] * m[8]);
 	}
 
+	// Partitioned TLASes: a partition's most instances, below the 100 to 1000 the Raytracing2 spec suggests for most of
+	// the build speed at little trace cost, unless that would give more than kPtlasMaxPartitions partitions.
+	constexpr uint32_t kPtlasLeafSize = 512;
+	constexpr uint32_t kPtlasMaxPartitions = 8192;
+	// Still instances wider than this share of the scene's diagonal (a ground plane, a landmark) go in the global
+	// partition, so their bounds bloat no partition's.
+	constexpr float kPtlasGlobalExtentShare = 0.05f;
+	// So few moving instances (characters, a door) go in the global partition, which costs no partition rebuild.
+	constexpr uint32_t kPtlasGlobalMovers = 256;
+
+	float Component(const float3 &v, int axis)
+	{
+		return axis == 0 ? v.x : (axis == 1 ? v.y : v.z);
+	}
+
+	// Splits items at the median of their centres along the widest axis of the centres until each part has at most
+	// leafSize items, and numbers the parts from firstPartition in partitionOf. Returns how many parts it made.
+	uint32_t SplitIntoPartitions(std::vector<uint32_t> &items,
+								 std::span<const float3> centres,
+								 uint32_t leafSize,
+								 uint32_t firstPartition,
+								 std::vector<uint32_t> &partitionOf,
+								 uint32_t &largest)
+	{
+		uint32_t parts = 0;
+		if (items.empty())
+		{
+			return 0;
+		}
+		std::vector<std::pair<size_t, size_t>> stack = { { 0, items.size() } };
+		while (!stack.empty())
+		{
+			const auto [begin, end] = stack.back();
+			stack.pop_back();
+			if (end - begin <= leafSize)
+			{
+				for (size_t k = begin; k < end; ++k)
+				{
+					partitionOf[items[k]] = firstPartition + parts;
+				}
+				largest = std::max(largest, static_cast<uint32_t>(end - begin));
+				++parts;
+				continue;
+			}
+			float3 lo = { FLT_MAX, FLT_MAX, FLT_MAX };
+			float3 hi = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+			for (size_t k = begin; k < end; ++k)
+			{
+				const float3 &c = centres[items[k]];
+				lo = { std::min(lo.x, c.x), std::min(lo.y, c.y), std::min(lo.z, c.z) };
+				hi = { std::max(hi.x, c.x), std::max(hi.y, c.y), std::max(hi.z, c.z) };
+			}
+			const float3 extent = { hi.x - lo.x, hi.y - lo.y, hi.z - lo.z };
+			const int axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : (extent.y >= extent.z ? 1 : 2);
+			const size_t mid = begin + (end - begin) / 2;
+			std::nth_element(items.begin() + begin,
+							 items.begin() + mid,
+							 items.begin() + end,
+							 [&](uint32_t a, uint32_t b)
+							 { return Component(centres[a], axis) < Component(centres[b], axis); });
+			stack.push_back({ mid, end });
+			stack.push_back({ begin, mid });
+		}
+		return parts;
+	}
+
 	float Luminance(const float3 &c)
 	{
 		return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
@@ -129,6 +196,26 @@ namespace
 		}();
 		return table[static_cast<uint32_t>(std::clamp(value, 0.0f, 1.0f) * 65535.0f + 0.5f)];
 	}
+
+	// Calls work(begin, end) over [0, count) in parallel tasks of up to grain items (one call when that is all): the
+	// per-frame loops over the moving instances, of which there may be millions.
+	template <typename Work>
+	void ParallelRanges(size_t count, size_t grain, const Work &work)
+	{
+		if (count <= grain)
+		{
+			work(size_t{ 0 }, count);
+			return;
+		}
+		std::vector<size_t> tasks((count + grain - 1) / grain);
+		std::iota(tasks.begin(), tasks.end(), size_t{ 0 });
+		std::for_each(std::execution::par,
+					  tasks.begin(),
+					  tasks.end(),
+					  [&](size_t task) { work(task * grain, std::min(count, (task + 1) * grain)); });
+	}
+
+	constexpr size_t kInstancesPerTask = 16384;
 
 	// One RGBA8 mip from the level above with a 2x2 box filter, the colour of sRGB textures averaged
 	// in linear space. An odd size drops its last row or column, as D3D rounds mip sizes down.
@@ -462,6 +549,12 @@ RenderGPUScene::RenderGPUScene(RenderContext *renderContext) :
 	{
 		throw std::runtime_error("Failed to create the light swarm pipeline (see the shader log above).");
 	}
+	ptlasWritesPipeline_ = renderContext->CreateComputePipeline(PATHTRACER_SHADER_DIR "PartitionedTLAS.slang",
+																"WritePartitionedTLASTransforms");
+	if (ptlasWritesPipeline_ == InvalidPipelineHandle)
+	{
+		throw std::runtime_error("Failed to create the partitioned TLAS writes pipeline (see the shader log above).");
+	}
 }
 
 RenderGPUScene::~RenderGPUScene()
@@ -567,8 +660,15 @@ void RenderGPUScene::CreateLightBuffers(std::span<const GpuLight> punctualLights
 	allEmitters.resize(lights.size(), static_cast<uint32_t>(emissionScales_.size()));
 	std::vector<GpuLight> objectLights = dynamicObjectLights_;
 	objectLights.resize(std::max<size_t>(objectLights.size(), 1), GpuLight{});
-	std::vector<uint32_t> lightInstances = dynamicLightInstance_;
-	lightInstances.resize(std::max<size_t>(lightInstances.size(), 1), 0);
+	// Per dynamic light, its row of the transforms UpdateLights writes: one per dynamic instance with lights, not
+	// per dynamic instance, of which there may be millions without any.
+	std::vector<uint32_t> lightInstances(std::max<size_t>(dynamicLightInstance_.size(), 1), 0);
+	for (size_t i = 0; i < dynamicLightInstance_.size(); ++i)
+	{
+		lightInstances[i] = static_cast<uint32_t>(
+				std::lower_bound(dynamicLitInstances_.begin(), dynamicLitInstances_.end(), dynamicLightInstance_[i]) -
+				dynamicLitInstances_.begin());
+	}
 
 	auto create = [&](const auto &elements, bool unorderedAccess, const char *debugName, UploadBatchHandle batch)
 	{
@@ -699,14 +799,15 @@ void RenderGPUScene::UpdateLights(const LightTreeOptions &tree, const LightSwarm
 	transformsWritten_ = false;
 	if (!dynamicObjectLights_.empty() && lightsPose_ != dynamicLightPose_)
 	{
-		std::vector<DynamicLightTransform> transforms(dynamicInstances_.size());
-		for (size_t i = 0; i < dynamicInstances_.size(); ++i)
+		std::vector<DynamicLightTransform> transforms(dynamicLitInstances_.size());
+		for (size_t i = 0; i < dynamicLitInstances_.size(); ++i)
 		{
-			const float *m = instances[dynamicInstances_[i]].worldMatrix;
+			const uint32_t d = dynamicLitInstances_[i];
+			const float *m = instances[dynamicInstances_[d]].worldMatrix;
 			std::copy(m, m + 12, transforms[i].m);
 			// The object-space corners are in the order CollectEmitters gave them at rest, which already
 			// accounts for a rest transform that mirrors.
-			transforms[i].swapCorners = (Determinant3x3(m) < 0.0f) != (dynamicRestMirrored_[i] != 0) ? 1u : 0u;
+			transforms[i].swapCorners = (Determinant3x3(m) < 0.0f) != (dynamicRestMirrored_[d] != 0) ? 1u : 0u;
 		}
 		ReserveLightBuffer<DynamicLightTransform>(renderContext_,
 												  frame.transforms,
@@ -938,13 +1039,21 @@ void RenderGPUScene::ApplyAnimationPose(const Animation::Pose &pose)
 		return;
 	}
 
-	for (const Animation::InstancePlacement &placement: pose.instances)
-	{
-		if (placement.instance < instances.size())
-		{
-			std::copy(placement.world.begin(), placement.world.end(), instances[placement.instance].worldMatrix);
-		}
-	}
+	ParallelRanges(pose.instances.size(),
+				   kInstancesPerTask,
+				   [&](size_t begin, size_t end)
+				   {
+					   for (size_t k = begin; k < end; ++k)
+					   {
+						   const Animation::InstancePlacement &placement = pose.instances[k];
+						   if (placement.instance < instances.size())
+						   {
+							   std::copy(placement.world.begin(),
+										 placement.world.end(),
+										 instances[placement.instance].worldMatrix);
+						   }
+					   }
+				   });
 	for (SceneCamera &camera: sceneCameras_)
 	{
 		if (camera.animatedNode != Animation::kNone)
@@ -1173,7 +1282,8 @@ void RenderGPUScene::UpdateDynamicLightBounds()
 	// Looser than the moved centroids' own bounds, which only costs the Morton codes some precision.
 	dynamicLightBoundsMin_ = float3(FLT_MAX, FLT_MAX, FLT_MAX);
 	dynamicLightBoundsMax_ = float3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
-	for (size_t i = 0; i < dynamicObjectLightBounds_.size(); ++i)
+	// Only the dynamic instances with lights have bounds.
+	for (const uint32_t i: dynamicLitInstances_)
 	{
 		const float3 lo = dynamicObjectLightBounds_[i][0];
 		const float3 hi = dynamicObjectLightBounds_[i][1];
@@ -1225,6 +1335,7 @@ void RenderGPUScene::PartitionDynamicLights(std::vector<uint32_t> &emitters)
 {
 	dynamicObjectLights_.clear();
 	dynamicLightInstance_.clear();
+	dynamicLitInstances_.clear();
 	dynamicObjectLightBounds_.assign(dynamicInstances_.size(),
 									 { float3(FLT_MAX, FLT_MAX, FLT_MAX), float3(-FLT_MAX, -FLT_MAX, -FLT_MAX) });
 	dynamicLightsMoved_ = false;
@@ -1441,6 +1552,11 @@ void RenderGPUScene::PartitionDynamicLights(std::vector<uint32_t> &emitters)
 	forEachLight([&](uint32_t, uint32_t &light) { light = newIndex[light]; });
 	findLightEmitters();
 	lightTreeBuilt_ = false;
+
+	dynamicLitInstances_.assign(dynamicLightInstance_.begin(), dynamicLightInstance_.end());
+	std::sort(dynamicLitInstances_.begin(), dynamicLitInstances_.end());
+	dynamicLitInstances_.erase(std::unique(dynamicLitInstances_.begin(), dynamicLitInstances_.end()),
+							   dynamicLitInstances_.end());
 }
 
 void RenderGPUScene::AppendPunctualLightEmitters()
@@ -2331,8 +2447,9 @@ void RenderGPUScene::PrepareAnimation()
 		dynamicInstances_.push_back(node.instance);
 		const float *m = instances[node.instance].worldMatrix;
 		dynamicRestMirrored_.push_back(Determinant3x3(m) < 0.0f);
-		std::copy(m, m + 12, dynamicLastFrameTransforms_.emplace_back().begin());
+		Scene::RowMajorToBLASTransform(m, dynamicLastFrameTransforms_.emplace_back().data());
 	}
+	lastFrameTransformsPose_ = UINT64_MAX;
 
 	// The skinned vertices as staged: their bind pose for the animation system, and their rows to move and upload.
 	primitiveSkinned_.assign(primitiveDescs.size(), 0);
@@ -3391,6 +3508,47 @@ void RenderGPUScene::SetMergeInstances(bool merge)
 	BuildInstanceStructures();
 }
 
+void RenderGPUScene::SetPartitionedTLAS(bool partitioned)
+{
+	if (partitioned == usePartitionedTlas_)
+	{
+		return;
+	}
+	usePartitionedTlas_ = partitioned;
+	if (frameTlases_.empty())
+	{
+		return;
+	}
+	DestroyInstanceStructures();
+	BuildInstanceStructures();
+}
+
+void RenderGPUScene::DestroyPartitionedTLASState()
+{
+	for (ResourceHandle *buffer: { &ptlasWrites_, &ptlasMovers_ })
+	{
+		if (*buffer != InvalidResourceHandle)
+		{
+			renderContext_->DestroyResource(*buffer);
+			*buffer = InvalidResourceHandle;
+		}
+	}
+	for (ResourceHandle buffer: ptlasTransformUploads_)
+	{
+		if (buffer != InvalidResourceHandle)
+		{
+			renderContext_->DestroyResource(buffer);
+		}
+	}
+	ptlasTransformUploads_.clear();
+	std::vector<float>().swap(ptlasTransformStaging_);
+	partitionedTlas_ = false;
+	ptlasMoverCount_ = 0;
+	ptlasMoversMove_ = false;
+	ptlasRegionCount_ = 0;
+	std::fill(std::begin(ptlasRegionOfKind_), std::end(ptlasRegionOfKind_), 0u);
+}
+
 void RenderGPUScene::DestroyInstanceStructures()
 {
 	for (const FrameTLASes &frame: frameTlases_)
@@ -3404,6 +3562,7 @@ void RenderGPUScene::DestroyInstanceStructures()
 		}
 	}
 	frameTlases_.clear();
+	DestroyPartitionedTLASState();
 	for (std::vector<AccelerationStructureHandle> *list:
 		 { &blases_, &ommBlases_, &prototypeBlases_, &prototypeOmmBlases_ })
 	{
@@ -3673,6 +3832,32 @@ void RenderGPUScene::BuildInstanceStructures()
 	std::vector<TLASInstance> omm2StateTlasInstances;
 	std::vector<TLASInstanceRef> tlasRefs;
 	std::vector<uint32_t> refOfTlasInstance;
+	// For partitioned TLASes: whether each TLAS instance moves (a dynamic instance, or one of a skinned BLAS, whose
+	// bounds change), and its world bounds where it was built.
+	std::vector<uint8_t> tlasMoving;
+	std::vector<TLASInstanceBounds> tlasBounds;
+	const bool haveBounds = primitiveBounds_.size() == primitiveDescs.size();
+	auto worldBounds = [&](uint32_t instance, std::span<const uint32_t> parts)
+	{
+		const float *m = instances[instance].worldMatrix;
+		TLASInstanceBounds bounds = { { FLT_MAX, FLT_MAX, FLT_MAX }, { -FLT_MAX, -FLT_MAX, -FLT_MAX } };
+		for (uint32_t p: parts)
+		{
+			// Without the vertices' bounds (no scene loaded them), the instance's origin stands for it.
+			const auto [lo, hi] =
+					haveBounds ? primitiveBounds_[p] : std::pair<float3, float3>{ float3{ 0, 0, 0 }, float3{ 0, 0, 0 } };
+			for (uint32_t corner = 0; corner < 8; ++corner)
+			{
+				const float3 w = TransformPoint(m,
+												(corner & 1) != 0 ? hi.x : lo.x,
+												(corner & 2) != 0 ? hi.y : lo.y,
+												(corner & 4) != 0 ? hi.z : lo.z);
+				bounds.lo = { std::min(bounds.lo.x, w.x), std::min(bounds.lo.y, w.y), std::min(bounds.lo.z, w.z) };
+				bounds.hi = { std::max(bounds.hi.x, w.x), std::max(bounds.hi.y, w.y), std::max(bounds.hi.z, w.z) };
+			}
+		}
+		return bounds;
+	};
 	bool anyMicromaps = false;
 	bool anyMaskMicromaps = false;
 	for (uint32_t r = 0; r < static_cast<uint32_t>(refs.size()); ++r)
@@ -3728,6 +3913,11 @@ void RenderGPUScene::BuildInstanceStructures()
 		omm2StateTlasInstances.push_back(tlasInstance);
 		tlasRefs.push_back(ref);
 		refOfTlasInstance.push_back(r);
+		const bool skinnedBlas = prototype == UINT32_MAX && primitiveSkinned_[ref.primitive];
+		tlasMoving.push_back(dynamicOfInstance_[ref.instance] != UINT32_MAX || skinnedBlas ? 1 : 0);
+		tlasBounds.push_back(prototype == UINT32_MAX
+									 ? worldBounds(ref.instance, std::span<const uint32_t>(&ref.primitive, 1))
+									 : worldBounds(ref.instance, prototypes[prototype]));
 	}
 
 	// The counts the UI shows.
@@ -3807,19 +3997,27 @@ void RenderGPUScene::BuildInstanceStructures()
 
 	// Without a mask's micromaps 2-state mode changes nothing, and the micromap TLAS serves for it too.
 	frameTlases_.resize(renderContext_->GetFramesInFlight());
+	const std::vector<TLASInstance> *kinds[3] = { &tlasInstances,
+												  anyMicromaps ? &ommTlasInstances : nullptr,
+												  anyMaskMicromaps ? &omm2StateTlasInstances : nullptr };
+	partitionedTlas_ = usePartitionedTlas_ && renderContext_->SupportsPartitionedTLAS() &&
+					   BuildPartitionedTLASes(tlasRefs, tlasMoving, tlasBounds, kinds);
 	for (FrameTLASes &frame: frameTlases_)
 	{
-		frame.tlas = renderContext_->CreateTLAS(tlasInstances);
-		renderContext_->BuildAccelerationStructure(frame.tlas);
-		if (anyMicromaps)
+		if (!partitionedTlas_)
 		{
-			frame.ommTlas = renderContext_->CreateTLAS(ommTlasInstances);
-			renderContext_->BuildAccelerationStructure(frame.ommTlas);
-		}
-		if (anyMaskMicromaps)
-		{
-			frame.omm2StateTlas = renderContext_->CreateTLAS(omm2StateTlasInstances);
-			renderContext_->BuildAccelerationStructure(frame.omm2StateTlas);
+			frame.tlas = renderContext_->CreateTLAS(tlasInstances);
+			renderContext_->BuildAccelerationStructure(frame.tlas);
+			if (anyMicromaps)
+			{
+				frame.ommTlas = renderContext_->CreateTLAS(ommTlasInstances);
+				renderContext_->BuildAccelerationStructure(frame.ommTlas);
+			}
+			if (anyMaskMicromaps)
+			{
+				frame.omm2StateTlas = renderContext_->CreateTLAS(omm2StateTlasInstances);
+				renderContext_->BuildAccelerationStructure(frame.omm2StateTlas);
+			}
 		}
 		frame.poseGeneration = dynamicPoseGeneration_;
 		// The skinned BLASes were built above from the vertex buffer, which holds the last uploaded pose (the staged
@@ -3832,11 +4030,13 @@ void RenderGPUScene::BuildInstanceStructures()
 	ommTlasInstances_ = anyMicromaps ? std::move(ommTlasInstances) : std::vector<TLASInstance>();
 	omm2StateTlasInstances_ = anyMaskMicromaps ? std::move(omm2StateTlasInstances) : std::vector<TLASInstance>();
 	dynamicTlasInstances_.clear();
+	previousTransformSources_.clear();
 	for (uint32_t i = 0; i < static_cast<uint32_t>(tlasRefs_.size()); ++i)
 	{
 		if (dynamicOfInstance_[tlasRefs_[i].instance] != UINT32_MAX)
 		{
 			dynamicTlasInstances_.push_back(i);
+			previousTransformSources_.push_back(dynamicOfInstance_[tlasRefs_[i].instance]);
 		}
 	}
 
@@ -3853,6 +4053,7 @@ void RenderGPUScene::BuildInstanceStructures()
 	transformDesc.structureByteStride = 4 * sizeof(float);
 	transformDesc.debugName = "Scene_PreviousTransforms";
 	previousTransforms_.resize(renderContext_->GetFramesInFlight());
+	previousTransformsPose_.assign(previousTransforms_.size(), UINT64_MAX); // written below, with this pose
 	for (ResourceHandle &buffer: previousTransforms_)
 	{
 		buffer = renderContext_->CreateUploadBuffer(transformDesc, ResourceViewType::ShaderResource, transforms.data());
@@ -3872,7 +4073,7 @@ void RenderGPUScene::BuildInstanceStructures()
 		}
 	}
 
-	logi("GPUScene: built {} BLAS(es) ({} with opacity micromaps) and {} TLAS(es) per frame in flight with {} "
+	logi("GPUScene: built {} BLAS(es) ({} with opacity micromaps) and {} {}TLAS(es) per frame in flight with {} "
 		 "instance(s)",
 		 builtBlases.size(),
 		 std::count_if(ommBlases_.begin(),
@@ -3882,7 +4083,325 @@ void RenderGPUScene::BuildInstanceStructures()
 							   prototypeOmmBlases_.end(),
 							   [](AccelerationStructureHandle h) { return h != InvalidAccelerationStructureHandle; }),
 		 1 + (anyMicromaps ? 1 : 0) + (anyMaskMicromaps ? 1 : 0),
+		 partitionedTlas_ ? "partitioned " : "",
 		 tlasInstances_.size());
+}
+
+bool RenderGPUScene::BuildPartitionedTLASes(std::span<const TLASInstanceRef> tlasRefs,
+											std::span<const uint8_t> moving,
+											std::span<const TLASInstanceBounds> bounds,
+											const std::vector<TLASInstance> *kinds[3])
+{
+	const auto start = std::chrono::steady_clock::now();
+	const uint32_t n = static_cast<uint32_t>(tlasRefs.size());
+
+	// The scene's extent, for the instances too large for a partition, and each instance's centre.
+	float3 sceneLo = { FLT_MAX, FLT_MAX, FLT_MAX };
+	float3 sceneHi = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+	std::vector<float3> centres(n);
+	for (uint32_t i = 0; i < n; ++i)
+	{
+		const TLASInstanceBounds &b = bounds[i];
+		sceneLo = { std::min(sceneLo.x, b.lo.x), std::min(sceneLo.y, b.lo.y), std::min(sceneLo.z, b.lo.z) };
+		sceneHi = { std::max(sceneHi.x, b.hi.x), std::max(sceneHi.y, b.hi.y), std::max(sceneHi.z, b.hi.z) };
+		centres[i] = { 0.5f * (b.lo.x + b.hi.x), 0.5f * (b.lo.y + b.hi.y), 0.5f * (b.lo.z + b.hi.z) };
+	}
+	auto diagonal = [](const float3 &lo, const float3 &hi)
+	{
+		const float3 d = { hi.x - lo.x, hi.y - lo.y, hi.z - lo.z };
+		return std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+	};
+	const float largeExtent = kPtlasGlobalExtentShare * diagonal(sceneLo, sceneHi);
+
+	// Still instances in spatial partitions; the moving ones in partitions of their own after them, so that a new
+	// pose rebuilds no still partition; the few very large still ones, and the movers when there are few, global.
+	std::vector<uint32_t> movers;
+	for (uint32_t i = 0; i < n; ++i)
+	{
+		if (moving[i] != 0)
+		{
+			movers.push_back(i);
+		}
+	}
+	const bool moversGlobal = movers.size() <= kPtlasGlobalMovers;
+	std::vector<uint32_t> partitionOf(n, PartitionedTLASGlobalPartition);
+	std::vector<uint32_t> still;
+	std::vector<uint32_t> movingSplit;
+	uint32_t globalCount = 0;
+	for (uint32_t i = 0; i < n; ++i)
+	{
+		if (moving[i] != 0)
+		{
+			if (moversGlobal)
+			{
+				++globalCount;
+			}
+			else
+			{
+				movingSplit.push_back(i);
+			}
+		}
+		else if (diagonal(bounds[i].lo, bounds[i].hi) > largeExtent)
+		{
+			++globalCount;
+		}
+		else
+		{
+			still.push_back(i);
+		}
+	}
+	const uint32_t leafSize = std::max(
+			kPtlasLeafSize, static_cast<uint32_t>((2ull * n + kPtlasMaxPartitions - 1) / kPtlasMaxPartitions));
+	uint32_t largest = 0;
+	const uint32_t stillPartitions = SplitIntoPartitions(still, centres, leafSize, 0, partitionOf, largest);
+	const uint32_t movingPartitions =
+			SplitIntoPartitions(movingSplit, centres, leafSize, stillPartitions, partitionOf, largest);
+
+	PartitionedTLASDesc desc;
+	desc.instanceCount = n;
+	desc.partitionCount = std::max(stillPartitions + movingPartitions, 1u);
+	desc.maxInstancesPerPartition = std::max(largest, 1u);
+	desc.maxInstancesInGlobalPartition = std::max(globalCount, 1u);
+
+	// Per TLAS kind, its partitioned TLAS for each frame in flight, and its movers' writes, shared with an earlier
+	// kind whose writes are the same bytes (they differ only where a BLAS or the 2-state flag does).
+	const uint32_t frames = static_cast<uint32_t>(frameTlases_.size());
+	const uint32_t moverCount = static_cast<uint32_t>(movers.size());
+	const size_t regionBytes = static_cast<size_t>(moverCount) * PartitionedTLASWriteStride;
+	std::vector<std::byte> writes;
+	std::vector<PartitionedTLASInstance> list(n);
+	std::vector<PartitionedTLASInstance> moverList(moverCount);
+	uint32_t regionCount = 0;
+	bool recorded = false;
+	try
+	{
+		for (uint32_t k = 0; k < 3; ++k)
+		{
+			if (kinds[k] == nullptr)
+			{
+				continue;
+			}
+			for (uint32_t i = 0; i < n; ++i)
+			{
+				const TLASInstance &source = (*kinds[k])[i];
+				PartitionedTLASInstance &instance = list[i];
+				instance.blas = source.blas;
+				std::memcpy(instance.transform, source.transform, sizeof(instance.transform));
+				instance.instanceID = source.instanceID;
+				instance.instanceMask = source.instanceMask;
+				instance.hitGroupIndex = source.hitGroupIndex;
+				instance.flags = source.flags;
+				instance.instanceIndex = i;
+				instance.partition = partitionOf[i];
+			}
+			const std::vector<AccelerationStructureHandle> handles =
+					renderContext_->CreatePartitionedTLASes(desc, list, frames);
+			recorded = true;
+			for (uint32_t f = 0; f < frames; ++f)
+			{
+				FrameTLASes &frame = frameTlases_[f];
+				(k == 0 ? frame.tlas : (k == 1 ? frame.ommTlas : frame.omm2StateTlas)) = handles[f];
+			}
+
+			if (moverCount == 0)
+			{
+				continue;
+			}
+			for (uint32_t m = 0; m < moverCount; ++m)
+			{
+				moverList[m] = list[movers[m]];
+			}
+			std::vector<std::byte> region(regionBytes);
+			renderContext_->EncodePartitionedTLASWrites(moverList, region);
+			uint32_t match = 0;
+			while (match < regionCount &&
+				   std::memcmp(writes.data() + match * regionBytes, region.data(), regionBytes) != 0)
+			{
+				++match;
+			}
+			if (match == regionCount)
+			{
+				writes.insert(writes.end(), region.begin(), region.end());
+				++regionCount;
+			}
+			ptlasRegionOfKind_[k] = match;
+		}
+	}
+	catch (const std::exception &e)
+	{
+		// Before any build was recorded, nothing is left to undo and the ordinary TLASes stand in. After, the
+		// recorded builds still need what they write, so it is fatal.
+		if (recorded)
+		{
+			throw;
+		}
+		logw("GPUScene: partitioned TLASes refused ({}); building ordinary TLASes", e.what());
+		return false;
+	}
+
+	if (moverCount > 0)
+	{
+		std::vector<uint32_t> moverDynamics(moverCount);
+		for (uint32_t m = 0; m < moverCount; ++m)
+		{
+			moverDynamics[m] = dynamicOfInstance_[tlasRefs[movers[m]].instance];
+			ptlasMoversMove_ |= moverDynamics[m] != UINT32_MAX;
+		}
+		const UploadBatchHandle batch = renderContext_->BeginUpload();
+		BufferDesc desc = {};
+		desc.sizeInBytes = writes.size();
+		desc.structureByteStride = sizeof(uint32_t);
+		desc.debugName = "Scene_PTLASWrites";
+		// WritePartitionedTLASTransforms writes it: without the usage flag its UAV is invalid, which removes the
+		// device.
+		desc.usageFlags = ResourceUsageFlags::UnorderedAccess;
+		ptlasWrites_ = renderContext_->CreateBuffer(desc, ResourceViewType::UnorderedAccess, writes.data(), batch);
+		desc.sizeInBytes = moverDynamics.size() * sizeof(uint32_t);
+		desc.usageFlags = ResourceUsageFlags::None;
+		desc.debugName = "Scene_PTLASMovers";
+		ptlasMovers_ = renderContext_->CreateBuffer(desc, ResourceViewType::ShaderResource, moverDynamics.data(), batch);
+		renderContext_->EndUpload(batch);
+	}
+	ptlasMoverCount_ = moverCount;
+	ptlasRegionCount_ = regionCount;
+
+	geometryStats_.stillPartitions = stillPartitions;
+	geometryStats_.movingPartitions = movingPartitions;
+	geometryStats_.globalInstances = globalCount;
+	geometryStats_.movingInstances = moverCount;
+	geometryStats_.largestPartition = largest;
+	logi("GPUScene: partitioned TLAS over {} instance(s): {} still and {} moving partition(s) of up to {} instance(s), "
+		 "{} in the global partition, {} mover(s) in {} write region(s), {:.1f} ms",
+		 n,
+		 stillPartitions,
+		 movingPartitions,
+		 largest,
+		 globalCount,
+		 moverCount,
+		 regionCount,
+		 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+	return true;
+}
+
+void RenderGPUScene::AddPartitionedTLASPasses(FrameGraph &frame, bool rebuild, bool rebuildSkins, bool skinned)
+{
+	const FrameTLASes target = frameTlases_[tlasFrame_];
+	const uint32_t moverCount = ptlasMoverCount_;
+
+	// The dynamic movers' transforms of this pose, from this frame's upload, into their writes. The pass is there
+	// every frame, writing only for a new pose.
+	if (ptlasMoversMove_)
+	{
+		ptlasTransformUploads_.resize(renderContext_->GetFramesInFlight(), InvalidResourceHandle);
+		ResourceHandle &upload = ptlasTransformUploads_[renderContext_->GetCurrentFrameIndex()];
+		const size_t dynamicCount = dynamicInstances_.size();
+		if (upload == InvalidResourceHandle)
+		{
+			BufferDesc desc = {};
+			desc.sizeInBytes = std::max<size_t>(dynamicCount, 1) * 12 * sizeof(float);
+			desc.structureByteStride = 4 * sizeof(float);
+			desc.debugName = "Scene_PTLASTransforms";
+			upload = renderContext_->CreateUploadBuffer(desc, ResourceViewType::ShaderResource);
+		}
+		const bool writeTransforms = rebuild;
+		if (writeTransforms)
+		{
+			ptlasTransformStaging_.resize(dynamicCount * 12);
+			// In parallel tasks: there may be millions of them.
+			constexpr size_t kPerTask = 16384;
+			std::vector<size_t> tasks((dynamicCount + kPerTask - 1) / kPerTask);
+			std::iota(tasks.begin(), tasks.end(), size_t{ 0 });
+			std::for_each(std::execution::par,
+						  tasks.begin(),
+						  tasks.end(),
+						  [&](size_t task)
+						  {
+							  const size_t end = std::min(dynamicCount, (task + 1) * kPerTask);
+							  for (size_t d = task * kPerTask; d < end; ++d)
+							  {
+								  Scene::RowMajorToBLASTransform(instances[dynamicInstances_[d]].worldMatrix,
+																 &ptlasTransformStaging_[d * 12]);
+							  }
+						  });
+			renderContext_->UpdateUploadBuffer(upload, ptlasTransformStaging_.data(), 0, dynamicCount * 12 * sizeof(float));
+		}
+
+		PtlasWriteConstants constants = {};
+		constants.moverCount = moverCount;
+		constants.regionCount = ptlasRegionCount_;
+		constants.regionWords = moverCount * PTLAS_WRITE_WORDS;
+		constants.moversHandle = frame.DescriptorIndex(ptlasMovers_);
+		constants.transformsHandle = frame.DescriptorIndex(upload);
+		constants.writesHandle = frame.DescriptorIndex(ptlasWrites_);
+		const PipelineHandle pipeline = ptlasWritesPipeline_;
+		rg::Pass writes = rg::Pass::Compute("Scene/PTLAS writes");
+		// Read-modify-write: only the transforms change, the rest of each write stays as it was made at load.
+		frame.UseBuffer(writes, ptlasWrites_, "Scene_PTLASWrites", rg::Access::ComputeShaderReadWrite);
+		frame.AddPass(std::move(writes.Executes(
+				[pipeline, constants, writeTransforms](rg::PassContext &ctx)
+				{
+					if (!writeTransforms)
+					{
+						return;
+					}
+					ctx.rc.SetComputePipeline(pipeline);
+					ctx.rc.SetCompute32BitConstants(&constants, sizeof(constants) / sizeof(uint32_t));
+					ctx.rc.Dispatch((constants.moverCount + PTLAS_WRITES_GROUP_SIZE - 1) / PTLAS_WRITES_GROUP_SIZE, 1, 1);
+				})));
+	}
+
+	// Each partitioned TLAS of the set rebuilds, in place, only the partitions the movers are in.
+	rg::Pass pass = rg::Pass::Compute("Scene/TLAS update");
+	const rg::Access build = rg::Access::AccelerationStructureBuildWrite;
+	frame.UseBuffer(pass, target.tlasSRV, "Scene_TLAS", build);
+	if (target.ommTlas != InvalidAccelerationStructureHandle)
+	{
+		frame.UseBuffer(pass, target.ommTlasSRV, "Scene_TLAS_OMM", build);
+	}
+	if (target.omm2StateTlas != InvalidAccelerationStructureHandle)
+	{
+		frame.UseBuffer(pass, target.omm2StateTlasSRV, "Scene_TLAS_OMM2State", build);
+	}
+	if (moverCount > 0)
+	{
+		frame.UseBuffer(pass, ptlasWrites_, "Scene_PTLASWrites", rg::Access::AccelerationStructureBuildInput);
+	}
+	if (skinned)
+	{
+		frame.UseBuffer(pass, vertexBuffer_, "Scene_Vertices", rg::Access::AccelerationStructureBuildInput);
+	}
+
+	uint64_t regionOffsets[3] = {};
+	for (uint32_t k = 0; k < 3; ++k)
+	{
+		regionOffsets[k] = static_cast<uint64_t>(ptlasRegionOfKind_[k]) * moverCount * PartitionedTLASWriteStride;
+	}
+	const ResourceHandle writes = ptlasWrites_;
+	frame.AddPass(std::move(pass.Executes(
+			[this, target, rebuild, rebuildSkins, writes, moverCount, regionOffsets](rg::PassContext &ctx)
+			{
+				if (rebuildSkins)
+				{
+					// In place, over the vertices the copy pass just wrote, then done before the TLASes read them.
+					for (AccelerationStructureHandle blas: skinnedBlases_)
+					{
+						ctx.rc.BuildAccelerationStructure(blas);
+					}
+					ctx.rc.UAVBarrierForAccelerationStructures();
+				}
+				if (!rebuild || moverCount == 0)
+				{
+					return;
+				}
+				const AccelerationStructureHandle tlases[3] = { target.tlas, target.ommTlas, target.omm2StateTlas };
+				for (uint32_t k = 0; k < 3; ++k)
+				{
+					if (tlases[k] != InvalidAccelerationStructureHandle)
+					{
+						ctx.rc.UpdatePartitionedTLAS(tlases[k], writes, regionOffsets[k], moverCount);
+					}
+				}
+			})));
 }
 
 void RenderGPUScene::AddAccelerationStructurePasses(FrameGraph &frame)
@@ -3896,17 +4415,51 @@ void RenderGPUScene::AddAccelerationStructurePasses(FrameGraph &frame)
 	// never change, whether they have moved since or not.
 	previousTransformFrame_ = renderContext_->GetCurrentFrameIndex();
 	const ResourceHandle previousTransforms = previousTransforms_[previousTransformFrame_];
-	for (uint32_t i: dynamicTlasInstances_)
+	// Not again when this frame's buffer already holds that pose, as when the animation is paused.
+	uint64_t &slotPose = previousTransformsPose_[previousTransformFrame_];
+	if (lastFrameTransformsPose_ == UINT64_MAX || slotPose != lastFrameTransformsPose_)
 	{
-		float transform[12];
-		Scene::RowMajorToBLASTransform(dynamicLastFrameTransforms_[dynamicOfInstance_[tlasRefs_[i].instance]].data(),
-									   transform);
-		renderContext_->UpdateUploadBuffer(previousTransforms, transform, i * sizeof(transform), sizeof(transform));
+		slotPose = lastFrameTransformsPose_;
+		// Gathered in parallel, then one upload per run of consecutive TLAS instances: there may be millions of
+		// them, mostly in long runs.
+		const size_t count = dynamicTlasInstances_.size();
+		previousTransformRun_.resize(count * 12);
+		ParallelRanges(count,
+					   kInstancesPerTask,
+					   [&](size_t begin, size_t end)
+					   {
+						   for (size_t k = begin; k < end; ++k)
+						   {
+							   const std::array<float, 12> &t = dynamicLastFrameTransforms_[previousTransformSources_[k]];
+							   std::copy(t.begin(), t.end(), previousTransformRun_.data() + k * 12);
+						   }
+					   });
+		size_t runStart = 0;
+		for (size_t k = 0; k < count; ++k)
+		{
+			if (k + 1 == count || dynamicTlasInstances_[k + 1] != dynamicTlasInstances_[k] + 1)
+			{
+				renderContext_->UpdateUploadBuffer(previousTransforms,
+												   previousTransformRun_.data() + runStart * 12,
+												   uint64_t(dynamicTlasInstances_[runStart]) * 12 * sizeof(float),
+												   (k + 1 - runStart) * 12 * sizeof(float));
+				runStart = k + 1;
+			}
+		}
 	}
-	for (size_t d = 0; d < dynamicInstances_.size(); ++d)
+	if (lastFrameTransformsPose_ != dynamicPoseGeneration_)
 	{
-		const float *m = instances[dynamicInstances_[d]].worldMatrix;
-		std::copy(m, m + 12, dynamicLastFrameTransforms_[d].begin());
+		lastFrameTransformsPose_ = dynamicPoseGeneration_;
+		ParallelRanges(dynamicInstances_.size(),
+					   kInstancesPerTask,
+					   [&](size_t begin, size_t end)
+					   {
+						   for (size_t d = begin; d < end; ++d)
+						   {
+							   Scene::RowMajorToBLASTransform(instances[dynamicInstances_[d]].worldMatrix,
+															  dynamicLastFrameTransforms_[d].data());
+						   }
+					   });
 	}
 
 	// This frame traces its own set, which only needs building again if the instances moved since it was
@@ -4020,6 +4573,12 @@ void RenderGPUScene::AddAccelerationStructurePasses(FrameGraph &frame)
 			tlases.poseGeneration != dynamicPoseGeneration_ || tlases.skinGeneration != skinUploadGeneration_;
 	tlases.poseGeneration = dynamicPoseGeneration_;
 	tlases.skinGeneration = skinUploadGeneration_;
+
+	if (partitionedTlas_)
+	{
+		AddPartitionedTLASPasses(frame, rebuild, rebuildSkins, skinned);
+		return;
+	}
 
 	if (rebuild && tlasInstancesGeneration_ != dynamicPoseGeneration_)
 	{

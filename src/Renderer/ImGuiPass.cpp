@@ -266,6 +266,21 @@ namespace
 							static_cast<double>(stats.instancedTriangles) / static_cast<double>(stats.uniqueTriangles));
 			}
 			CountRow("TLAS instances", stats.tlasInstances);
+			if (scene.IsPartitionedTLAS())
+			{
+				CountRow("Still partitions",
+						 stats.stillPartitions,
+						 "Partitions of instances that never move, whose BVHs no frame rebuilds");
+				CountRow("Moving partitions",
+						 stats.movingPartitions,
+						 "Partitions of moving instances, rebuilt at each new pose");
+				CountRow("Global instances",
+						 stats.globalInstances,
+						 "Instances held one by one rather than in a partition: very large ones, and the movers when "
+						 "there are few");
+				CountRow("Moving instances", stats.movingInstances, "TLAS instances written again at each new pose");
+				CountRow("Largest partition", stats.largestPartition);
+			}
 			CountRow("BLASes", stats.blases, "Per primitive placed on its own, plus one per merged prototype");
 			if (stats.prototypes > 0)
 			{
@@ -1190,6 +1205,20 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 							  "instance of a BLAS with a geometry per part, instead of an instance and BLAS each, "
 							  "so rays enter one BVH per object rather than one per part. Rebuilds every BLAS and "
 							  "TLAS when changed");
+
+		const bool partitionedSupported = renderContext->SupportsPartitionedTLAS();
+		ImGui::BeginDisabled(!partitionedSupported);
+		ImGui::Checkbox("Partitioned TLAS", &settings_.partitionedTlas);
+		ImGui::SetItemTooltip("The TLASes as partitioned TLASes: still instances in spatial partitions that keep their "
+							  "BVHs, moving ones in partitions of their own whose instances a GPU pass writes at each "
+							  "new pose, so animation rebuilds only those. Off: ordinary TLASes, rebuilt whole from the "
+							  "CPU at each new pose. Rebuilds every BLAS and TLAS when changed");
+		ImGui::EndDisabled();
+		if (!partitionedSupported)
+		{
+			ImGui::TextDisabled("Partitioned TLAS needs the D3D12 raytracing preview (Developer Mode) and driver "
+								"support");
+		}
 
 		const bool micromaps = scene_.HasOpacityMicromaps();
 		ImGui::BeginDisabled(!micromaps);

@@ -76,7 +76,7 @@ static float QueryDisplayPeakNits(void *hwnd)
 }
 
 //constexpr const char *kDefaultScenePath = "h:\\AMD-GI1\\assets\\EmissiveMeshes\\EmissiveMeshes.glb";
-constexpr const char *kDefaultScenePath = "h:\\Intelsponza\\glTF\\Intelsponza.gltf";
+//constexpr const char *kDefaultScenePath = "h:\\Intelsponza\\glTF\\Intelsponza.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\gltf-research-scenes\\scenes\\crown\\gltf\\crown_extended.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\glTF-Sample-Assets\\Models\\MetalRoughSpheres\\glTF-Binary\\MetalRoughSpheres.glb";
 //constexpr const char *kDefaultScenePath = "H:\\bistro_roughmetal.glb";
@@ -93,7 +93,7 @@ constexpr const char *kDefaultScenePath = "h:\\Intelsponza\\glTF\\Intelsponza.gl
 //constexpr const char *kDefaultScenePath = "h:\\AncientCathedral.glb";
 //constexpr const char *kDefaultScenePath = "h:\\DarkFantasyChurch.glb";
 //constexpr const char *kDefaultScenePath = "h:\\SubwayStation.glb";
-//constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor.gltf";
+//constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor_Full.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\DirtyGlass.glb";
 //constexpr const char *kDefaultScenePath = "H:\\PineForest\\PineForest.gltf";
 
@@ -814,6 +814,15 @@ int Run(const char *scenePath)
 			gpuScene.SetMergeInstances(settings.mergeInstances);
 			logi("Rebuilt the acceleration structures {} merged instances in {:.2f} s",
 				 settings.mergeInstances ? "with" : "without",
+				 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+		}
+		if (settings.partitionedTlas != gpuScene.GetPartitionedTLAS())
+		{
+			renderContext->WaitForGPUIdle();
+			const auto start = std::chrono::steady_clock::now();
+			gpuScene.SetPartitionedTLAS(settings.partitionedTlas);
+			logi("Rebuilt the acceleration structures with {} TLASes in {:.2f} s",
+				 gpuScene.IsPartitionedTLAS() ? "partitioned" : "ordinary",
 				 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 		}
 
