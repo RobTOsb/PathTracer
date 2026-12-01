@@ -696,7 +696,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		return;
 	}
 
-	// Without the approximations the reference ignores the firefly clamp and specular antialiasing settings.
+	// Without the approximations the reference ignores the firefly filter and specular antialiasing settings.
 	const bool reference = settings_.renderMode == RenderMode::Reference;
 	const bool unbiasedReference = reference && !settings_.reference.approximations;
 
@@ -757,7 +757,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 			ImGui::SetItemTooltip("Paths per pixel each frame traces one after another; too many in a heavy scene "
 								  "can make a frame long enough for the driver to reset the GPU");
 			ImGui::Checkbox("Real-time approximations", &referenceSettings.approximations);
-			ImGui::SetItemTooltip("Keep the firefly clamp and specular antialiasing, as in the real-time image. "
+			ImGui::SetItemTooltip("Keep the firefly filter and specular antialiasing, as in the real-time image. "
 								  "Off: the reference converges to the unbiased image");
 			if (ImGui::Button("Restart"))
 			{
@@ -1326,29 +1326,6 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SetItemTooltip("Indirect bounces off specular reflection and transmission and coat lobes, and through "
 							  "thin smooth walls");
 		ImGui::BeginDisabled(unbiasedReference);
-		ImGui::Checkbox("Clamp indirect", &settings_.clampIndirect);
-		ImGui::SetItemTooltip("Firefly clamp: each indirect light contribution is scaled down to at most this in its "
-							  "brightest channel (biased darker)");
-		ImGui::BeginDisabled(!settings_.clampIndirect);
-		ImGui::SliderFloat("Indirect clamp",
-						   &settings_.indirectClampValue,
-						   0.1f,
-						   1000.0f,
-						   "%.2f",
-						   ImGuiSliderFlags_Logarithmic);
-		ImGui::EndDisabled();
-		ImGui::Checkbox("Clamp direct", &settings_.clampDirect);
-		ImGui::SetItemTooltip(
-				"Firefly clamp for the light the visible surface scatters (sparkling highlights on glossy "
-				"metal and rough glass). Lights seen directly or in mirror-like surfaces are not clamped");
-		ImGui::BeginDisabled(!settings_.clampDirect);
-		ImGui::SliderFloat("Direct clamp",
-						   &settings_.directClampValue,
-						   0.1f,
-						   1000.0f,
-						   "%.2f",
-						   ImGuiSliderFlags_Logarithmic);
-		ImGui::EndDisabled();
 		ImGui::Checkbox("Firefly filter", &settings_.fireflyFilter);
 		ImGui::SetItemTooltip("RTXPT's firefly filter: the light a path finds is scaled down to at most the threshold "
 							  "times the exposure's middle grey, times a path probability heuristic that shrinks with "
@@ -1475,11 +1452,6 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::Checkbox("Blended guides", &settings_.blendGuides);
 		ImGui::SetItemTooltip("DLSS-RR guides mix an alpha-blended surface with what is behind it by its opacity, "
 							  "instead of showing whichever layer the camera ray took (noisy albedo on decals)");
-		ImGui::Checkbox("Patterned pane guides", &settings_.patternedPaneGuides);
-		ImGui::SetItemTooltip(
-				"Pixels seen through a thin transmissive surface tinted by a texture pattern give DLSS-RR "
-				"that surface's depth, normal and motion vectors, with its tint as the albedo, instead of "
-				"those of what is behind it, which then moves with the surface's motion vectors");
 		ImGui::SliderInt("Glass reflection splits", &settings_.glassReflectionSplits, 0, 4);
 		ImGui::SetItemTooltip("Smooth glass in front of the camera, thin panes or solid, whose reflection is traced as "
 							  "well as what it lets through, instead of one or the other. 0 = off");

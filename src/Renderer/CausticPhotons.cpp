@@ -119,7 +119,10 @@ void CausticPhotons::PrepareMap(FrameConstants &constants, bool sunActive, float
 		return;
 	}
 	const float maxRoughness = std::clamp(settings.maxRoughness, 0.0f, 1.0f);
-	scene_.CollectPhotonCasters(maxRoughness, casters_);
+	{
+		CPU_SCOPE("Photon casters");
+		scene_.CollectPhotonCasters(maxRoughness, casters_);
+	}
 	if (casters_.empty())
 	{
 		return;

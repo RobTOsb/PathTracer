@@ -448,7 +448,6 @@ rg::ResourceId PathTracerPass::AddPasses(FrameGraph &frame)
 	constants.serCoherenceHintBits = hintBits;
 	constants.shadowInstanceMask = settings_.blendedShadows ? 0xFFu : 0xFFu & ~static_cast<uint>(INSTANCE_MASK_BLENDED);
 	constants.blendGuides = settings_.blendGuides && scene_.HasBlendedInstances() ? 1u : 0u;
-	constants.paneGuides = settings_.patternedPaneGuides && scene_.HasPatternedPanes() ? 1u : 0u;
 	constants.materialOverrides = (settings_.specularMaterials ? 0u : MATERIAL_OVERRIDE_NO_SPECULAR) |
 								  (settings_.transmissiveMaterials ? 0u : MATERIAL_OVERRIDE_NO_TRANSMISSION) |
 								  (settings_.specularMultiScatter ? 0u : MATERIAL_OVERRIDE_NO_MULTISCATTER);
@@ -462,10 +461,6 @@ rg::ResourceId PathTracerPass::AddPasses(FrameGraph &frame)
 	constants.anisotropicSegments = static_cast<uint>(std::max(settings_.anisotropicSegments, 0));
 	// TracePath counts splits in 7 bits.
 	constants.glassReflectionSplits = static_cast<uint>(std::clamp(settings_.glassReflectionSplits, 0, 15));
-	constants.indirectClamp =
-			settings_.clampIndirect && approximations ? std::max(settings_.indirectClampValue, 0.0f) : FLT_MAX;
-	constants.directClamp =
-			settings_.clampDirect && approximations ? std::max(settings_.directClampValue, 0.0f) : FLT_MAX;
 	constants.opaqueAlphaDiffuseBounces = settings_.opaqueAlphaDiffuseBounces > 0 && approximations
 												  ? static_cast<uint>(settings_.opaqueAlphaDiffuseBounces)
 												  : UINT32_MAX;

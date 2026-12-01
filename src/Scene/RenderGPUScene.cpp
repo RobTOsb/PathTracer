@@ -41,8 +41,6 @@ namespace
 	constexpr bool kForceBlendAsMask = false;
 	// D3D12_RAYTRACING_OPACITY_MICROMAP_STATE, two bits per micro-triangle in 4-state micromaps.
 	constexpr uint8_t kMicroTriangleTransparent = 0;
-	// The standard deviation of a texture's linear luminance above which it is a pattern rather than a flat colour.
-	constexpr double kColourPatternMinDeviation = 0.02;
 	constexpr uint8_t kMicroTriangleOpaque = 1;
 	constexpr uint8_t kMicroTriangleUnknownTransparent = 2;
 	constexpr uint8_t kMicroTriangleUnknownOpaque = 3;
@@ -88,6 +86,22 @@ namespace
 		return { x * m[0] + y * m[4] + z * m[8] + m[3],
 				 x * m[1] + y * m[5] + z * m[9] + m[7],
 				 x * m[2] + y * m[6] + z * m[10] + m[11] };
+	}
+
+	// The bounds of an object-space box moved by m: its centre moved, its half size through the magnitudes of m (Arvo),
+	// which are the moved corners' bounds.
+	void TransformBox(const float *m, const float3 &lo, const float3 &hi, float3 &worldLo, float3 &worldHi)
+	{
+		const float3 c = (lo + hi) * 0.5f;
+		const float3 e = (hi - lo) * 0.5f;
+		const float3 centre = TransformPoint(m, c.x, c.y, c.z);
+		const float3 extent = {
+			fabsf(m[0]) * e.x + fabsf(m[4]) * e.y + fabsf(m[8]) * e.z,
+			fabsf(m[1]) * e.x + fabsf(m[5]) * e.y + fabsf(m[9]) * e.z,
+			fabsf(m[2]) * e.x + fabsf(m[6]) * e.y + fabsf(m[10]) * e.z,
+		};
+		worldLo = centre - extent;
+		worldHi = centre + extent;
 	}
 
 	float Determinant3x3(const float *m)
@@ -491,46 +505,6 @@ namespace
 			*v = float4(p.x, p.y, p.z, v->w);
 		}
 		return light;
-	}
-
-	// Whether a texture's colour varies across it as a pattern (dirt, print) rather than being flat or nearly so:
-	// the standard deviation of its linear luminance over a grid of at most about 64k samples.
-	bool HasColourPattern(const Scene::Texture &texture)
-	{
-		const uint8_t *pixels = texture.GetPixels();
-		if (!texture.IsValid() || pixels == nullptr)
-		{
-			return false;
-		}
-		static const std::array<float, 256> kLinear = [] {
-			std::array<float, 256> table{};
-			for (int i = 0; i < 256; ++i)
-			{
-				const float c = static_cast<float>(i) / 255.0f;
-				table[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
-			}
-			return table;
-		}();
-		const int32_t width = texture.GetWidth();
-		const int32_t height = texture.GetHeight();
-		const int32_t step = std::max(1, static_cast<int32_t>(std::sqrt(static_cast<double>(width) * height / 65536.0)));
-		double sum = 0.0;
-		double sumSquares = 0.0;
-		uint64_t count = 0;
-		for (int32_t y = 0; y < height; y += step)
-		{
-			for (int32_t x = 0; x < width; x += step)
-			{
-				const uint8_t *p = pixels + (static_cast<size_t>(y) * width + x) * 4;
-				const double luminance = 0.2126 * kLinear[p[0]] + 0.7152 * kLinear[p[1]] + 0.0722 * kLinear[p[2]];
-				sum += luminance;
-				sumSquares += luminance * luminance;
-				++count;
-			}
-		}
-		const double mean = sum / static_cast<double>(count);
-		const double variance = sumSquares / static_cast<double>(count) - mean * mean;
-		return variance > kColourPatternMinDeviation * kColourPatternMinDeviation;
 	}
 } // namespace
 
@@ -1333,17 +1307,10 @@ void RenderGPUScene::UpdateDynamicLightBounds()
 						   {
 							   continue;
 						   }
-						   const float *m = instances[dynamicInstances_[i]].worldMatrix;
-						   const float3 c = (lo + hi) * 0.5f;
-						   const float3 e = (hi - lo) * 0.5f;
-						   const float3 centre = TransformPoint(m, c.x, c.y, c.z);
-						   const float3 extent = {
-							   fabsf(m[0]) * e.x + fabsf(m[4]) * e.y + fabsf(m[8]) * e.z,
-							   fabsf(m[1]) * e.x + fabsf(m[5]) * e.y + fabsf(m[9]) * e.z,
-							   fabsf(m[2]) * e.x + fabsf(m[6]) * e.y + fabsf(m[10]) * e.z,
-						   };
-						   bounds[0] = MinFloat3(bounds[0], centre - extent);
-						   bounds[1] = MaxFloat3(bounds[1], centre + extent);
+						   float3 worldLo, worldHi;
+						   TransformBox(instances[dynamicInstances_[i]].worldMatrix, lo, hi, worldLo, worldHi);
+						   bounds[0] = MinFloat3(bounds[0], worldLo);
+						   bounds[1] = MaxFloat3(bounds[1], worldHi);
 					   }
 					   taskBounds[begin / kInstancesPerTask] = bounds;
 				   });
@@ -3076,10 +3043,6 @@ void RenderGPUScene::BuildMaterials(const Scene::GLTFScene &scene,
 		if (material.IsThinWalled())
 		{
 			gpu.transmissionFlags |= TRANSMISSION_THIN_WALLED;
-			if (gpu.transmission > 0.0f && HasColourPattern(material.GetAlbedoTexture()))
-			{
-				gpu.transmissionFlags |= TRANSMISSION_TEXTURED_TINT;
-			}
 		}
 		// KHR_materials_specular. The colour may exceed 1 (SetGltfSpecular moves the excess into the weight).
 		const float *specularColour = material.GetSpecularColour();
@@ -3243,7 +3206,6 @@ void RenderGPUScene::UploadMaterials(const std::vector<GpuMaterial> &sourceMater
 	materialCasterRoughness_.reserve(materials.size());
 	materialCasterMirrorRoughness_.clear();
 	materialCasterMirrorRoughness_.reserve(materials.size());
-	hasPatternedPanes_ = false;
 	for (GpuMaterial &packed: materials)
 	{
 		// Clamped here rather than baked, so cached scenes get it too.
@@ -3260,7 +3222,6 @@ void RenderGPUScene::UploadMaterials(const std::vector<GpuMaterial> &sourceMater
 			packed.emissiveFlags.y |= GPU_MATERIAL_SIMPLE;
 		}
 		materialGeometry_.push_back(MaterialGeometryFlags(material));
-		hasPatternedPanes_ |= IsPassThroughMaterial(material) && (material.transmissionFlags & TRANSMISSION_TEXTURED_TINT) != 0;
 		// Solid glass refracts and metal mirrors. Thin-walled materials cast none at all (TracePhoton stops photons at
 		// their lobes): a pane lets light straight through, which is direct light, and its glints are left out.
 		float casterRoughness = FLT_MAX;
@@ -3296,27 +3257,35 @@ void RenderGPUScene::CollectPhotonCasters(float maxRoughness, std::vector<Photon
 	{
 		return;
 	}
-	for (const TLASInstanceRef &ref: EnumerateTLASInstances())
+	if (!casterCandidatesValid_)
 	{
-		const uint32_t material = primitiveDescs[ref.primitive].materialIndex;
-		if (material >= materialCasterRoughness_.size() || !(materialCasterRoughness_[material] <= maxRoughness))
+		casterCandidates_.clear();
+		for (const TLASInstanceRef &ref: EnumerateTLASInstances())
+		{
+			const uint32_t material = primitiveDescs[ref.primitive].materialIndex;
+			if (material < materialCasterRoughness_.size() && materialCasterRoughness_[material] < FLT_MAX)
+			{
+				CasterCandidate candidate = { ref.instance, ref.primitive, material, {}, {} };
+				const auto &[lo, hi] = primitiveBounds_[ref.primitive];
+				TransformBox(instances[ref.instance].worldMatrix, lo, hi, candidate.lo, candidate.hi);
+				casterCandidates_.push_back(candidate);
+			}
+		}
+		casterCandidatesValid_ = true;
+	}
+	for (CasterCandidate &candidate: casterCandidates_)
+	{
+		if (!(materialCasterRoughness_[candidate.material] <= maxRoughness))
 		{
 			continue;
 		}
-		const auto &[lo, hi] = primitiveBounds_[ref.primitive];
-		const float *m = instances[ref.instance].worldMatrix;
-		float3 worldLo = { FLT_MAX, FLT_MAX, FLT_MAX };
-		float3 worldHi = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
-		for (uint32_t corner = 0; corner < 8; ++corner)
+		if (candidate.instance < dynamicOfInstance_.size() && dynamicOfInstance_[candidate.instance] != UINT32_MAX)
 		{
-			const float3 w = TransformPoint(m,
-											(corner & 1) != 0 ? hi.x : lo.x,
-											(corner & 2) != 0 ? hi.y : lo.y,
-											(corner & 4) != 0 ? hi.z : lo.z);
-			worldLo = { std::min(worldLo.x, w.x), std::min(worldLo.y, w.y), std::min(worldLo.z, w.z) };
-			worldHi = { std::max(worldHi.x, w.x), std::max(worldHi.y, w.y), std::max(worldHi.z, w.z) };
+			const auto &[lo, hi] = primitiveBounds_[candidate.primitive];
+			TransformBox(instances[candidate.instance].worldMatrix, lo, hi, candidate.lo, candidate.hi);
 		}
-		casters.push_back({ worldLo, worldHi, materialCasterMirrorRoughness_[material] <= maxRoughness });
+		casters.push_back(
+				{ candidate.lo, candidate.hi, materialCasterMirrorRoughness_[candidate.material] <= maxRoughness });
 	}
 }
 
@@ -3324,6 +3293,7 @@ void RenderGPUScene::UpdateInstances(const Scene::GLTFScene &scene)
 {
 	const size_t previousCount = instances.size();
 	(void) FillInstances(scene);
+	casterCandidatesValid_ = false;
 	if (instanceBuffer_ != InvalidResourceHandle && instances.size() == previousCount)
 	{
 		renderContext_->UpdateUploadBuffer(instanceBuffer_,
@@ -3876,6 +3846,7 @@ void RenderGPUScene::DestroyInstanceStructures()
 	tlasFrame_ = 0;
 	tlasFramesUpdated_ = 0; // no last frame in the new TLASes
 	previousTransformFrame_ = 0;
+	casterCandidatesValid_ = false;
 }
 
 void RenderGPUScene::BuildInstanceStructures()

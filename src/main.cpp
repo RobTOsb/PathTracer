@@ -79,12 +79,12 @@ static float QueryDisplayPeakNits(void *hwnd)
 //constexpr const char *kDefaultScenePath = "h:\\landscape\\view-0.glb";
 //constexpr const char *kDefaultScenePath = "h:\\modern_apartment.glb";
 //constexpr const char *kDefaultScenePath = "h:\\LucyCheckerboard.glb";
-constexpr const char *kDefaultScenePath = "h:\\StressTest\\StressTest.glb";
+//constexpr const char *kDefaultScenePath = "h:\\StressTest\\StressTest.glb";
 //constexpr const char *kDefaultScenePath = "h:\\TheMetro.glb";
 //constexpr const char *kDefaultScenePath = "h:\\AncientCathedral.glb";
 //constexpr const char *kDefaultScenePath = "h:\\DarkFantasyChurch.glb";
 //constexpr const char *kDefaultScenePath = "h:\\SubwayStation.glb";
-//constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor_Full.gltf";
+constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor_Full.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\DirtyGlass.glb";
 //constexpr const char *kDefaultScenePath = "H:\\PineForest\\PineForest.gltf";
 

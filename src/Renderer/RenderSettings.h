@@ -228,7 +228,7 @@ struct ReferenceSettings
 {
 	int samples = 1024; // paths per pixel to stop at, 0 = never stop
 	int samplesPerFrame = 1; // paths per pixel each dispatch traces in turn
-	// The firefly clamp and specular antialiasing, biased approximations for the real-time image. Off makes the
+	// The firefly filter and specular antialiasing, biased approximations for the real-time image. Off makes the
 	// reference converge to the unbiased image; on matches what DLSS-RR is given.
 	bool approximations = false;
 	// The UI bumps this to start the accumulation over.
@@ -313,15 +313,6 @@ struct RenderSettings
 	// Real-time: paths per pixel each frame, averaged, 1 to kMaxSamplesPerPixel. Under DLSS-RR they all start
 	// through the frame's jitter.
 	int samplesPerPixel = 1;
-	// Firefly clamp: each contribution of indirect light (more than one scattering away from the surface the
-	// camera sees, PSR's mirrors and glass and pass-throughs not counting) is scaled down to at most
-	// indirectClampValue in its largest channel. Biased darker.
-	bool clampIndirect = false;
-	float indirectClampValue = 5.0f;
-	// The same for direct light: what the surface the camera sees scatters, by light sampling or a sample of a
-	// lobe that is not mirror-like. Light the camera sees, also as a mirror-like surface's image, is not clamped.
-	bool clampDirect = false;
-	float directClampValue = 1.0f;
 	// RTXPT's firefly filter
 	bool fireflyFilter = true;
 	float fireflyFilterThreshold = 0.050f;
@@ -359,9 +350,6 @@ struct RenderSettings
 	// DLSS-RR guides of blended surfaces: the layer mixed with what is behind it by opacity, deterministically,
 	// instead of whichever layer the camera ray took by chance (FrameConstants::blendGuides).
 	bool blendGuides = true;
-	// DLSS-RR guides of what is seen through a pass-through surface whose tint is a pattern: that surface's, its
-	// tint as the diffuse albedo, so the pattern moves with it (FrameConstants::paneGuides).
-	bool patternedPaneGuides = true;
 	int glassReflectionSplits = 2;
 	// Solid subsurface materials: the orders of scattering inside the object that are rendered, light
 	// straight through and one scattering event path traced, the rest from a diffusion profile. All off

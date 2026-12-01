@@ -42,6 +42,7 @@
 // 29: glTF skins (Animation::Skin, Joint, SkinnedPrimitive, VertexInfluence tables); skin joints and anchors are posed
 //     nodes.
 // 30: TRANSMISSION_TEXTURED_TINT in GpuMaterial's transmission flags (the bit was the old baked pass-through flag).
+//     The patterned pane guides that read it are gone; the bit is left in version 30 caches, unread.
 // 31: each texture is a DDS image (header, then its mips) that TextureStreamer streams from; specular textures remapped.
 // 32: morph targets (Animation::MorphSet, MorphTarget, MorphDelta tables, weights channels); SkinnedPrimitive may have
 //     no skin, Channel has a component count.

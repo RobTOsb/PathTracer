@@ -29,12 +29,11 @@ static const uint PATH_CHAIN_ACTIVE = 0x20; // the camera state's chain follows 
 // specular hit distance.
 static const uint PATH_HIT_DISTANCE_PENDING = 0x40;
 static const uint PATH_PANE_HIT_PENDING = 0x80; // the brightest pane's reflection ray ends at the next hit
-static const uint PATH_DIRECT_SEGMENT = 0x100;
 // Diffuse bounces so far, 4 bits; the rest of the bounce count are specular ones.
 static const uint PATH_DIFFUSE_BOUNCES_SHIFT = 9;
 static const uint PATH_DIFFUSE_BOUNCES_MASK = 0xF;
 // The segment left the surface the camera sees by a mirror-like lobe, so the light it finds is that surface's
-// image, which the firefly clamp leaves alone.
+// image, which the firefly filter leaves alone.
 static const uint PATH_MIRROR_SEGMENT = 0x2000;
 // A chain ended on a specular reflection, so the next hit gives the hit distance of the surface it ended on.
 static const uint PATH_END_HIT_PENDING = 0x8000;
@@ -83,16 +82,6 @@ bool ChainActive(uint flags)
 }
 
 
-// The firefly clamp: a contribution is scaled down to at most directClamp in its largest channel if the surface
-// the camera sees scattered it (direct), to indirectClamp if it came further, and not at all if the camera sees
-// it (seen), also in a mirror-like surface.
-float3 ClampFirefly(float3 contribution, bool seen, bool direct)
-{
-    float limit = direct ? g_Frame.directClamp : g_Frame.indirectClamp;
-    float m = MaxComponent(contribution);
-    return seen || m <= limit ? contribution : contribution * (limit / m);
-}
-
 // RTXPT's firefly filter (PathTracerHelpers.hlsli). Each path carries k, 1 from the camera, which every scatter
 // shrinks by a probability heuristic of the sample (ScatterFireflyK). Light a vertex finds (its emission or the sky with
 // their MIS weights, a light sample's f cos L / pdf, the air's in-scattering) is scaled down to at most k times the
@@ -129,12 +118,6 @@ float ScatterFireflyK(float k, float pdf, float lobeProbability)
     float angle = pdf > 0.0 ? 2.0 * acos(max(-1.0, 1.0 - (1.0 / pdf) / TWO_PI)) : 0.0;
     float p = 32.0 / (32.0 + angle * angle) * sqrt(saturate(lobeProbability));
     return max(FIREFLY_MIN_K, k * p);
-}
-
-// Whether light along the segment just traced reaches the surface the camera sees or a surface it left.
-bool DirectSegment(uint flags, bool fromCamera, bool chainActive)
-{
-    return fromCamera || chainActive || (flags & PATH_DIRECT_SEGMENT) != 0;
 }
 
 // Whether the camera sees light along the segment just traced, also in a mirror-like surface it left.
@@ -275,7 +258,6 @@ SurfaceShading ShadeSurfaceBegin<let SIMPLE : bool>(HitPayload payload, float3 o
     bool frontFace = dot(OctDecode(payload.Ng), wo) > 0.0;
     // Light found here is direct for a surface the camera sees, or for the one the segment left.
     bool visible = fromCamera || chainActive;
-    bool directArrival = DirectSegment(flags, fromCamera, chainActive);
     bool seenArrival = SeenSegment(flags, fromCamera, chainActive);
 
     HitInfo hit = UnpackHit(payload, origin, dir);
@@ -305,8 +287,7 @@ SurfaceShading ShadeSurfaceBegin<let SIMPLE : bool>(HitPayload payload, float3 o
     OpenPBRBaseParams mat = LoadMaterial(hit, cone.width * g_Frame.textureLodScale, bounce < g_Frame.anisotropicSegments,
                                          SIMPLE, specularAA, diffuseBounces >= g_Frame.reducedMaterialDiffuseBounces);
     if (frontFace && any(hit.emission > 0.0))
-        radiance += ClampFirefly(throughput * FireflyFilter(hit.emission * emissionWeight, seenArrival, fireflyK), seenArrival,
-                                 directArrival);
+        radiance += throughput * FireflyFilter(hit.emission * emissionWeight, seenArrival, fireflyK);
 
     // Opaque and thin-walled surfaces are treated as two-sided: face the frame towards the viewer
     // so a back face is not mistaken for the inside of a transmissive object. The vertex normal follows
@@ -410,7 +391,7 @@ SurfaceOutcome ShadeSurfaceEnd<let SIMPLE : bool>(SurfaceShading shading, LightS
             // Clamped unshadowed, which the shadow ray's visibility (at most 1) only scales down.
             float3 light = FireflyFilter(fCos * ls.radiance * shadowTransmittance * (w / ls.pdf), false,
                                          ScatterFireflyK(fireflyK, ls.pdf, 1.0));
-            neeContribution = ClampFirefly(throughput * light, false, visible);
+            neeContribution = throughput * light;
             traceShadowRay = true;
         }
     }
@@ -700,10 +681,9 @@ SurfaceOutcome ShadeSurfaceEnd<let SIMPLE : bool>(SurfaceShading shading, LightS
             SubsurfaceExit exit = (SubsurfaceExit)0;
             // Its light carries the throughput already, so the firefly filter's limit takes on the throughput's average.
             if (dot(dir, hit.Ng) < 0.0)
-                radiance += ClampFirefly(FireflyFilter(SubsurfaceScatter(mat, hit.position, hit.Ng, hit.N, hit.materialId, dir, throughput,
-                                                                         bounce + 1, rng, exit),
-                                                       false, fireflyK, (throughput.x + throughput.y + throughput.z) * (1.0 / 3.0)),
-                                         false, visible);
+                radiance += FireflyFilter(SubsurfaceScatter(mat, hit.position, hit.Ng, hit.N, hit.materialId, dir, throughput,
+                                                            bounce + 1, rng, exit),
+                                          false, fireflyK, (throughput.x + throughput.y + throughput.z) * (1.0 / 3.0));
             continuePath = exit.valid;
             origin = exit.origin;
             dir = exit.dir;
@@ -810,8 +790,8 @@ float3 TracePath(float3 origin, float3 dir, inout uint rng)
                 if (bounce < g_Frame.atmosphereInScatterSegments)
                 {
                     bool seen = SeenSegment(flags, fromCamera, chainActive);
-                    radiance += ClampFirefly(throughput * FireflyFilter(AtmosphereInScattering(origin, dir, segmentLength, fromCamera || chainActive, rng), seen, fireflyK),
-                                             seen, DirectSegment(flags, fromCamera, chainActive));
+                    radiance += throughput * FireflyFilter(AtmosphereInScattering(origin, dir, segmentLength, fromCamera || chainActive, rng),
+                                                           seen, fireflyK);
                 }
                 throughput *= AtmosphereTransmittance(segmentLength);
             }
@@ -863,8 +843,7 @@ float3 TracePath(float3 origin, float3 dir, inout uint rng)
                     float skyWeight = skyPdf > 0.0 ? PowerHeuristic(prevBsdfPdf, skyPdf) : 1.0;
                     bool seen = SeenSegment(flags, fromCamera, chainActive);
                     float3 sky = SkyRadiance(origin, dir, Lsun, skyWeight, fromCamera || chainActive, seen, rng);
-                    radiance += ClampFirefly(throughput * FireflyFilter(sky, seen, fireflyK), seen,
-                                             DirectSegment(flags, fromCamera, chainActive));
+                    radiance += throughput * FireflyFilter(sky, seen, fireflyK);
                 }
                 break;
             }
@@ -901,7 +880,7 @@ float3 TracePath(float3 origin, float3 dir, inout uint rng)
                 break;
 
             if (!outcome.passThrough)
-                flags = SetFlag(flags & ~PATH_FROM_CAMERA, PATH_DIRECT_SEGMENT, fromCamera || chainActive);
+                flags &= ~PATH_FROM_CAMERA;
 
             // Russian roulette, but not while a PSR chain is open: ending the path there would end the
             // chain short, so a random scatter of pixels each frame would fall back to the glass's guides.
@@ -954,7 +933,7 @@ float3 TracePath(float3 origin, float3 dir, inout uint rng)
         if ((deferredFlags & DEFERRED_REFLECTION) != 0)
         {
             // Solid glass's reflection leaves the surface the camera saw.
-            flags |= PATH_DIRECT_SEGMENT | PATH_MIRROR_SEGMENT;
+            flags |= PATH_MIRROR_SEGMENT;
             flags = SetFlag(flags, PATH_PANE_HIT_PENDING, (deferredFlags & DEFERRED_BRIGHTEST_PANE) != 0);
             flags = (flags & ~PATH_FROM_CAMERA) | DEFERRED_SMOOTH_SEGMENT;
         }
@@ -1088,31 +1067,6 @@ void ResolveBlendGuides(inout CameraState s, float3 origin)
     g.diffuseAlbedo = lerp(behind.diffuseAlbedo, front.diffuseAlbedo, opacity);
     g.specularAlbedo = lerp(behind.specularAlbedo, front.specularAlbedo, opacity);
     g.blendOpacity = 1.0;
-    s.guides = g;
-}
-
-// Pixels seen through a pass-through surface whose tint is a pattern (TRANSMISSION_TEXTURED_TINT): the pattern sits
-// in the image at that surface and moves with it, while the guides' surface behind it moves by its own parallax, so
-// DLSS-RR's history, following the latter, would not match the former. Its guides take their place, with the tint the
-// camera saw through it as their diffuse albedo; a reflection it split stays with the panes (FinishGuides). Only the
-// first surface along the camera ray counts. s needs CAMERA_GUIDES, CAMERA_PANES, CAMERA_VIEW and CAMERA_DIRECTION.
-void PatternedPaneGuides(inout CameraState s, float3 origin)
-{
-    if (all(s.transmittance >= 1.0))
-        return;
-    float3 dir = s.cameraDir;
-    float tMax = s.guides.position.w == 0.0 ? FLT_MAX : s.distance * (1.0 - BLEND_GUIDE_SLACK);
-    HitPayload payload;
-    if (!TraceGuideSurface(origin, dir, 0.0, tMax, uint(INSTANCE_MASK_SOLID), payload))
-        return;
-    MaterialData material = LoadGpuMaterial(UnpackHit(payload, origin, dir).materialId);
-    if (!IsPassThrough(material) || (material.transmissionFlags & TRANSMISSION_TEXTURED_TINT) == 0)
-        return;
-    float unused;
-    PrimaryGuides g = SurfaceGuides(payload, origin, dir, float3(1.0, 1.0, 1.0), unused);
-    g.diffuseAlbedo = s.transmittance;
-    if (s.panes.luminance > 0.0)
-        g.specularAlbedo = float3(0.0, 0.0, 0.0);
     s.guides = g;
 }
 
@@ -1321,8 +1275,6 @@ void RayGen()
 #endif
     if (g_Frame.blendGuides != 0)
         ResolveBlendGuides(camera, origin);
-    if (g_Frame.paneGuides != 0)
-        PatternedPaneGuides(camera, origin);
     PrimaryGuides guides = FinishGuides(camera, origin);
     // Only guides of the surface the camera sees in the open: not PSR's virtual ones, nor through or off glass.
     if (g_Frame.guideSamples != 0 && !guides.replaced && !guides.reflectorIsPane && all(camera.transmittance == 1.0))

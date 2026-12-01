@@ -280,12 +280,6 @@ public:
 		return hasBlendedInstances_;
 	}
 
-	// Some material is a pass-through surface whose tint is a pattern (TRANSMISSION_TEXTURED_TINT).
-	bool HasPatternedPanes() const
-	{
-		return hasPatternedPanes_;
-	}
-
 	// Some primitive has opacity micromaps and the device can trace them.
 	bool HasOpacityMicromaps() const
 	{
@@ -525,6 +519,23 @@ public:
 		bool reflects;
 	};
 	void CollectPhotonCasters(float maxRoughness, std::vector<PhotonCaster> &casters) const;
+
+private:
+	// The TLAS instances whose material could cast a caustic at any roughness, with their world bounds, found on the
+	// first CollectPhotonCasters after the instance structures are built: the rest of the scene, of which there may be
+	// millions of instances, is not looked at again. Only the dynamic instances' bounds change.
+	struct CasterCandidate
+	{
+		uint32_t instance;
+		uint32_t primitive;
+		uint32_t material;
+		float3 lo;
+		float3 hi;
+	};
+	mutable std::vector<CasterCandidate> casterCandidates_;
+	mutable bool casterCandidatesValid_ = false;
+
+public:
 
 	// The geometry counts the UI shows, from the last build of the BLASes and TLASes (so they follow
 	// SetMergeInstances). Unique counts are over the primitives some instance places.
@@ -949,7 +960,6 @@ private:
 	ResourceHandle ptlasMovers_ = InvalidResourceHandle; // StructuredBuffer<uint>, per mover, its dynamic instance
 	PipelineHandle ptlasWritesPipeline_ = InvalidPipelineHandle;
 	bool hasBlendedInstances_ = false; // some TLAS instance is INSTANCE_MASK_BLENDED
-	bool hasPatternedPanes_ = false; // some material is a pass-through surface with TRANSMISSION_TEXTURED_TINT
 	uint32_t tlasFrame_ = 0; // the set the current frame traces
 	uint32_t tlasFramesUpdated_ = 0; // frames UpdateAccelerationStructures has picked a set for, up to 2
 
