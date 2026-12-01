@@ -16,7 +16,7 @@ namespace Animation
 		// Takes new tables (a scene load), which must outlive this. The pose is empty until the next Evaluate.
 		void Reset(const AnimationData &data);
 
-		// Nothing to pose: no channels, joints or skinned meshes.
+		// Nothing to pose: no channels, joints, skinned or morphed meshes.
 		bool IsEmpty() const
 		{
 			return data_.nodes.empty();
@@ -27,6 +27,7 @@ namespace Animation
 			return !data_.channels.empty();
 		}
 
+		// Skinned or morphed primitives, whose vertices every pose moves.
 		bool HasSkins() const
 		{
 			return !data_.skinnedPrimitives.empty();
@@ -48,12 +49,24 @@ namespace Animation
 			return static_cast<uint32_t>(data_.joints.size());
 		}
 
+		// Skinned or morphed.
 		uint32_t GetSkinnedVertexCount() const
 		{
 			return static_cast<uint32_t>(data_.bindVertices.size());
 		}
 
-		// Poses every node at this many seconds into the animations and skins the meshes to match.
+		// Meshes with morph targets, and their targets over all their primitives.
+		uint32_t GetMorphSetCount() const
+		{
+			return static_cast<uint32_t>(data_.morphSets.size());
+		}
+
+		uint32_t GetMorphTargetCount() const
+		{
+			return static_cast<uint32_t>(data_.morphTargets.size());
+		}
+
+		// Poses every node at this many seconds into the animations, and morphs and skins the meshes to match.
 		const Pose &Evaluate(float seconds);
 
 		// As the last Evaluate left it.
@@ -62,7 +75,7 @@ namespace Animation
 			return pose_;
 		}
 
-		// CPU time of the last Evaluate, and the part of it spent skinning.
+		// CPU time of the last Evaluate, and the part of it spent morphing and skinning.
 		double GetEvaluateMs() const
 		{
 			return evaluateMs_;
@@ -84,6 +97,7 @@ namespace Animation
 		};
 
 		void PoseNodes(float time);
+		void PoseMorphWeights(float time);
 		void PlaceInstances();
 		void SkinMeshes();
 
@@ -94,6 +108,7 @@ namespace Animation
 		std::vector<uint32_t> placingNodes_; // the nodes that place an instance themselves, in node order
 		std::vector<uint8_t> nodeAnimated_; // per node, whether a channel animates it
 		std::vector<uint32_t> animatedNodes_; // the nodes channels animate
+		std::vector<uint32_t> morphSetOfNode_; // per node, its morph set or kNone
 		// The nodes grouped by depth in the hierarchy, depth d at [depthStarts_[d], depthStarts_[d + 1]).
 		std::vector<uint32_t> nodesByDepth_;
 		std::vector<uint32_t> depthStarts_;
@@ -101,6 +116,7 @@ namespace Animation
 		Pose pose_;
 		std::vector<LocalPose> localPoses_;
 		std::vector<Matrix3x4> jointMatrices_; // per joint of every skin, from the bind pose to the anchor's space
+		std::vector<SkinVertex> morphedVertices_; // per skinned vertex, morphed before skinning
 		double evaluateMs_ = 0.0;
 		double skinningMs_ = 0.0;
 	};

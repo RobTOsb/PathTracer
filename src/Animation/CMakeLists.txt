@@ -1,5 +1,6 @@
 add_library(Animation STATIC
     AnimationSystem.cpp
+    Morphing.cpp
     Skinning.cpp
 )
 

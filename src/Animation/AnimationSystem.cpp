@@ -1,5 +1,6 @@
 #include "AnimationSystem.h"
 
+#include "Morphing.h"
 #include "Skinning.h"
 
 #include "Instance.h" // GLTFScene's: Scene::ComposeTRS, Scene::ComposeAffine
@@ -85,6 +86,11 @@ namespace Animation
 		std::vector<uint8_t> skinnedInstance;
 		for (const SkinnedPrimitive &primitive: data_.skinnedPrimitives)
 		{
+			// Only a skin places its instance; a morphed mesh's node does.
+			if (primitive.skin == kNone)
+			{
+				continue;
+			}
 			if (primitive.instance >= skinnedInstance.size())
 			{
 				skinnedInstance.resize(primitive.instance + 1, 0);
@@ -108,10 +114,25 @@ namespace Animation
 		animatedNodes_.clear();
 		for (const Channel &channel: data_.channels)
 		{
-			if (!nodeAnimated_[channel.node])
+			if (channel.path != Scene::AnimationPath::Weights && !nodeAnimated_[channel.node])
 			{
 				nodeAnimated_[channel.node] = 1;
 				animatedNodes_.push_back(channel.node);
+			}
+		}
+
+		morphSetOfNode_.assign(data_.nodes.size(), kNone);
+		for (size_t m = 0; m < data_.morphSets.size(); ++m)
+		{
+			morphSetOfNode_[data_.morphSets[m].node] = static_cast<uint32_t>(m);
+		}
+		morphedVertices_.clear();
+		for (const SkinnedPrimitive &primitive: data_.skinnedPrimitives)
+		{
+			if (primitive.morphSet != kNone && primitive.skin != kNone)
+			{
+				morphedVertices_.resize(data_.bindVertices.size());
+				break;
 			}
 		}
 
@@ -144,6 +165,7 @@ namespace Animation
 		const auto start = std::chrono::steady_clock::now();
 		pose_.seconds = duration_ > 0.0f ? seconds - std::floor(seconds / duration_) * duration_ : 0.0f;
 		PoseNodes(pose_.seconds);
+		PoseMorphWeights(pose_.seconds);
 		PlaceInstances();
 		const auto skinStart = std::chrono::steady_clock::now();
 		SkinMeshes();
@@ -166,19 +188,25 @@ namespace Animation
 		}
 		for (const Channel &channel: data_.channels)
 		{
+			if (channel.path == Scene::AnimationPath::Weights)
+			{
+				continue;
+			}
 			LocalPose &pose = localPoses_[channel.node];
 			float *target = channel.path == Scene::AnimationPath::Translation ? pose.translation
 							: channel.path == Scene::AnimationPath::Rotation  ? pose.rotation
 																			  : pose.scale;
 			float value[4];
+			const uint32_t components = Scene::AnimationPathComponents(channel.path);
 			Scene::SampleAnimation(channel.path,
 								   channel.interpolation,
 								   data_.times.data() + channel.firstTime,
 								   data_.values.data() + channel.firstValue,
 								   channel.keyCount,
+								   components,
 								   time,
 								   value);
-			std::copy(value, value + Scene::AnimationPathComponents(channel.path), target);
+			std::copy(value, value + components, target);
 			pose.animated = true;
 		}
 
@@ -211,6 +239,32 @@ namespace Animation
 		}
 	}
 
+	void AnimationSystem::PoseMorphWeights(float time)
+	{
+		// The weights at rest, with what the channels animate replaced.
+		pose_.morphWeights.assign(data_.morphWeights.begin(), data_.morphWeights.end());
+		for (const Channel &channel: data_.channels)
+		{
+			if (channel.path != Scene::AnimationPath::Weights)
+			{
+				continue;
+			}
+			const uint32_t set = morphSetOfNode_[channel.node];
+			if (set == kNone || channel.components != data_.morphSets[set].weightCount)
+			{
+				continue;
+			}
+			Scene::SampleAnimation(channel.path,
+								   channel.interpolation,
+								   data_.times.data() + channel.firstTime,
+								   data_.values.data() + channel.firstValue,
+								   channel.keyCount,
+								   channel.components,
+								   time,
+								   pose_.morphWeights.data() + data_.morphSets[set].firstWeight);
+		}
+	}
+
 	void AnimationSystem::PlaceInstances()
 	{
 		pose_.instances.resize(placingNodes_.size());
@@ -228,7 +282,7 @@ namespace Animation
 		uint32_t placed = kNone;
 		for (const SkinnedPrimitive &primitive: data_.skinnedPrimitives)
 		{
-			if (primitive.instance != placed)
+			if (primitive.skin != kNone && primitive.instance != placed)
 			{
 				pose_.instances.push_back({ primitive.instance, pose_.nodeWorlds[data_.skins[primitive.skin].anchor] });
 				placed = primitive.instance;
@@ -260,11 +314,38 @@ namespace Animation
 		pose_.skinnedVertices.resize(data_.bindVertices.size());
 		for (const SkinnedPrimitive &primitive: data_.skinnedPrimitives)
 		{
-			const Skin &skin = data_.skins[primitive.skin];
-			SkinVertices(std::span<const Matrix3x4>(jointMatrices_).subspan(skin.firstJoint, skin.jointCount),
-						 data_.influences.subspan(primitive.firstVertex, primitive.vertexCount),
-						 data_.bindVertices.subspan(primitive.firstVertex, primitive.vertexCount),
-						 std::span<SkinVertex>(pose_.skinnedVertices).subspan(primitive.firstVertex, primitive.vertexCount));
+			std::span<const SkinVertex> source = data_.bindVertices.subspan(primitive.firstVertex, primitive.vertexCount);
+			const std::span<SkinVertex> out =
+					std::span<SkinVertex>(pose_.skinnedVertices).subspan(primitive.firstVertex, primitive.vertexCount);
+
+			// Morph targets first, in the mesh's space: straight to the output without a skin, else for it to read.
+			if (primitive.morphSet != kNone)
+			{
+				const MorphSet &set = data_.morphSets[primitive.morphSet];
+				const std::span<SkinVertex> morphed =
+						primitive.skin == kNone
+								? out
+								: std::span<SkinVertex>(morphedVertices_).subspan(primitive.firstVertex, primitive.vertexCount);
+				MorphVertices(std::span<const float>(pose_.morphWeights).subspan(set.firstWeight, set.weightCount),
+							  data_.morphTargets.subspan(primitive.firstTarget, set.weightCount),
+							  data_.morphDeltas,
+							  source,
+							  morphed);
+				source = morphed;
+			}
+
+			if (primitive.skin != kNone)
+			{
+				const Skin &skin = data_.skins[primitive.skin];
+				SkinVertices(std::span<const Matrix3x4>(jointMatrices_).subspan(skin.firstJoint, skin.jointCount),
+							 data_.influences.subspan(primitive.firstVertex, primitive.vertexCount),
+							 source,
+							 out);
+			}
+			else if (primitive.morphSet == kNone)
+			{
+				std::copy(source.begin(), source.end(), out.begin());
+			}
 		}
 	}
 } // namespace Animation

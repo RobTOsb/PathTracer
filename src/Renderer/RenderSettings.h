@@ -90,7 +90,9 @@ struct AnimationSettings
 	float duration = 0.0f; // seconds, the longest animation, which they loop over
 	uint32_t skinCount = 0;
 	uint32_t jointCount = 0;
-	uint32_t skinnedVertices = 0;
+	uint32_t skinnedVertices = 0; // skinned or morphed
+	uint32_t morphedMeshes = 0;
+	uint32_t morphTargets = 0; // over every morphed primitive
 	// The CPU cost of the last pose, which main sets each time it poses the scene.
 	float evaluateMs = 0.0f;
 	float skinningMs = 0.0f;

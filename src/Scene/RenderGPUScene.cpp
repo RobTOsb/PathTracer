@@ -1028,6 +1028,10 @@ Animation::AnimationData RenderGPUScene::GetAnimationData() const
 	data.skinnedPrimitives = skinnedPrimitives_;
 	data.influences = skinInfluences_;
 	data.bindVertices = skinBindVertices_;
+	data.morphSets = morphSets_;
+	data.morphWeights = morphWeights_;
+	data.morphTargets = morphTargets_;
+	data.morphDeltas = morphDeltas_;
 	return data;
 }
 
@@ -1817,6 +1821,10 @@ void RenderGPUScene::SerialiseTables(Archive &archive,
 	archive.Table(skinJoints_);
 	archive.Table(skinnedPrimitives_);
 	archive.Table(skinInfluences_);
+	archive.Table(morphSets_);
+	archive.Table(morphWeights_);
+	archive.Table(morphTargets_);
+	archive.Table(morphDeltas_);
 	archive.Table(sceneCameras_);
 	archive.Table(punctualLights_);
 	archive.Value(boundsMin_);
@@ -1940,15 +1948,40 @@ bool RenderGPUScene::ValidateTables(const std::vector<GpuMaterial> &materials, u
 			return false;
 		}
 	}
+	std::vector<uint32_t> morphSetOfNode(animatedNodes_.size(), UINT32_MAX);
+	for (size_t m = 0; m < morphSets_.size(); ++m)
+	{
+		const Animation::MorphSet &set = morphSets_[m];
+		if (set.node >= animatedNodes_.size() || set.weightCount == 0 ||
+			static_cast<uint64_t>(set.firstWeight) + set.weightCount > morphWeights_.size())
+		{
+			return false;
+		}
+		morphSetOfNode[set.node] = static_cast<uint32_t>(m);
+	}
+	for (const Animation::MorphTarget &target: morphTargets_)
+	{
+		if (static_cast<uint64_t>(target.firstDelta) + target.deltaCount > morphDeltas_.size())
+		{
+			return false;
+		}
+	}
 	for (const Animation::Channel &channel: animationChannels_)
 	{
-		if (channel.node >= animatedNodes_.size() || channel.path > Scene::AnimationPath::Scale ||
+		if (channel.node >= animatedNodes_.size() || channel.path > Scene::AnimationPath::Weights ||
 			channel.interpolation > Scene::AnimationInterpolation::CubicSpline || channel.keyCount == 0 ||
 			static_cast<uint64_t>(channel.firstTime) + channel.keyCount > animationTimes_.size() ||
 			static_cast<uint64_t>(channel.firstValue) + static_cast<uint64_t>(channel.keyCount) *
 																Scene::AnimationValuesPerKey(channel.interpolation) *
-																Scene::AnimationPathComponents(channel.path) >
+																channel.components >
 					animationValues_.size())
+		{
+			return false;
+		}
+		const bool weights = channel.path == Scene::AnimationPath::Weights;
+		if (weights ? morphSetOfNode[channel.node] == UINT32_MAX ||
+							  morphSets_[morphSetOfNode[channel.node]].weightCount != channel.components
+					: channel.components != Scene::AnimationPathComponents(channel.path))
 		{
 			return false;
 		}
@@ -1970,12 +2003,38 @@ bool RenderGPUScene::ValidateTables(const std::vector<GpuMaterial> &materials, u
 	}
 	for (const Animation::SkinnedPrimitive &primitive: skinnedPrimitives_)
 	{
-		if (primitive.skin >= skins_.size() || primitive.instance >= instances.size() ||
+		const bool skinned = primitive.skin != Animation::kNone;
+		const bool morphed = primitive.morphSet != Animation::kNone;
+		if ((skinned && primitive.skin >= skins_.size()) || (!skinned && !morphed) || primitive.instance >= instances.size() ||
 			primitive.primitive >= primitiveDescs.size() ||
 			primitive.vertexCount != primitiveDescs[primitive.primitive].vertexCount ||
 			static_cast<uint64_t>(primitive.firstVertex) + primitive.vertexCount > skinInfluences_.size())
 		{
 			return false;
+		}
+		if (morphed)
+		{
+			if (primitive.morphSet >= morphSets_.size() ||
+				static_cast<uint64_t>(primitive.firstTarget) + morphSets_[primitive.morphSet].weightCount >
+						morphTargets_.size())
+			{
+				return false;
+			}
+			for (uint32_t t = 0; t < morphSets_[primitive.morphSet].weightCount; ++t)
+			{
+				const Animation::MorphTarget &target = morphTargets_[primitive.firstTarget + t];
+				for (uint32_t d = target.firstDelta; d < target.firstDelta + target.deltaCount; ++d)
+				{
+					if (morphDeltas_[d].vertex >= primitive.vertexCount)
+					{
+						return false;
+					}
+				}
+			}
+		}
+		if (!skinned)
+		{
+			continue;
 		}
 		const uint32_t jointCount = skins_[primitive.skin].jointCount;
 		for (uint32_t v = primitive.firstVertex; v < primitive.firstVertex + primitive.vertexCount; ++v)
@@ -2023,6 +2082,10 @@ bool RenderGPUScene::LoadGPUScene(const std::filesystem::path &cachePath)
 		skinJoints_.clear();
 		skinnedPrimitives_.clear();
 		skinInfluences_.clear();
+		morphSets_.clear();
+		morphWeights_.clear();
+		morphTargets_.clear();
+		morphDeltas_.clear();
 		sceneCameras_.clear();
 		punctualLights_.clear();
 		ReleaseStaging();
@@ -2110,16 +2173,27 @@ void RenderGPUScene::BuildAnimation(const Scene::GLTFScene &scene, const std::ve
 	skinJoints_.clear();
 	skinnedPrimitives_.clear();
 	skinInfluences_.clear();
+	morphSets_.clear();
+	morphWeights_.clear();
+	morphTargets_.clear();
+	morphDeltas_.clear();
 
-	// The nodes the channels animate. Those given as a matrix have no parts for a channel to replace.
+	// The nodes the channels animate. Those given as a matrix have no parts for a channel to replace, though their
+	// morph weights can still be animated.
 	const size_t nodeCount = scene.GetInstanceCount();
 	std::vector<uint8_t> targeted(nodeCount, 0);
+	std::vector<uint8_t> weightsTargeted(nodeCount, 0);
 	for (size_t a = 0; a < scene.GetAnimationCount(); ++a)
 	{
 		const Scene::Animation &animation = scene.GetAnimation(a);
 		for (const Scene::AnimationChannel &channel: animation.GetChannels())
 		{
 			const Scene::Instance &node = scene.GetInstance(channel.node);
+			if (channel.path == Scene::AnimationPath::Weights)
+			{
+				weightsTargeted[channel.node] = 1;
+				continue;
+			}
 			if (node.HasMatrix())
 			{
 				logw("GPUScene: animation '{}' targets node '{}', whose transform is a matrix, so it is left out",
@@ -2194,6 +2268,81 @@ void RenderGPUScene::BuildAnimation(const Scene::GLTFScene &scene, const std::ve
 		}
 	}
 
+	// The morphed instances: a node whose mesh has morph targets, the same number on each of its primitives, and whose
+	// weights an animation moves or rest away from zero (else the mesh is as staged). Like a skin, the targets move
+	// the mesh's vertices in place, so a mesh more than one node draws keeps its base shape.
+	std::vector<uint32_t> morphTargetsOfNode(nodeCount, 0);
+	std::vector<std::vector<float>> morphRestWeights(nodeCount);
+	for (size_t n = 0; n < nodeCount; ++n)
+	{
+		if (instanceOfNode[n] == UINT32_MAX)
+		{
+			continue;
+		}
+		const Scene::Instance &source = scene.GetInstance(n);
+		const Scene::Mesh &mesh = scene.GetMesh(source.GetMeshIndex());
+		uint32_t targetCount = 0;
+		bool consistent = true;
+		for (const Scene::Primitive &primitive: mesh.GetPrimitives())
+		{
+			if (!IsUsablePrimitive(primitive))
+			{
+				continue;
+			}
+			if (targetCount == 0)
+			{
+				targetCount = primitive.GetMorphTargetCount();
+			}
+			consistent &= primitive.GetMorphTargetCount() == targetCount;
+		}
+		if (targetCount == 0 && consistent)
+		{
+			if (weightsTargeted[n])
+			{
+				logw("GPUScene: an animation moves the morph weights of node '{}', whose mesh has no morph targets",
+					 source.GetName());
+			}
+			continue;
+		}
+
+		// The node's weights, else the mesh's, else zero.
+		std::vector<float> weights(targetCount, 0.0f);
+		const std::vector<float> &nodeWeights = source.GetMorphWeights();
+		const std::vector<float> &meshWeights = mesh.GetWeights();
+		const std::vector<float> &given = !nodeWeights.empty() ? nodeWeights : meshWeights;
+		if (given.size() == targetCount)
+		{
+			weights = given;
+		}
+		else if (!given.empty())
+		{
+			logw("GPUScene: node '{}' gives {} morph weight(s) for {} target(s), so they rest at zero",
+				 source.GetName(),
+				 given.size(),
+				 targetCount);
+		}
+		const bool moves = weightsTargeted[n] ||
+						   std::any_of(weights.begin(), weights.end(), [](float w) { return w != 0.0f; });
+		if (!moves)
+		{
+			continue;
+		}
+
+		const char *refusal = !consistent ? "its primitives have different numbers of morph targets"
+							  : meshUsers[source.GetMeshIndex()] > 1 ? "other nodes draw its mesh too"
+																	 : nullptr;
+		if (refusal != nullptr)
+		{
+			logw("GPUScene: morph targets of node '{}' left out, as {}, so the mesh keeps its base shape",
+				 source.GetName(),
+				 refusal);
+			continue;
+		}
+		morphTargetsOfNode[n] = targetCount;
+		morphRestWeights[n] = std::move(weights);
+		posed[n] = 1;
+	}
+
 	// Depth first from the roots, so the table lists every posed node after its parent. A node is posed when it moves,
 	// with its own channels or a parent's, or when a skin needs it (above). Only moving nodes take their children
 	// along: a still skeleton root does not make the scene under it dynamic.
@@ -2237,18 +2386,33 @@ void RenderGPUScene::BuildAnimation(const Scene::GLTFScene &scene, const std::ve
 		stack.insert(stack.end(), children[n].begin(), children[n].end());
 	}
 
-	// The skins the skinned instances use, each once, and their primitives' influences, in instance order.
+	// The skins the skinned instances use, each once, the morph sets of the morphed ones, and their primitives'
+	// influences and morph targets, in instance order.
 	std::vector<uint32_t> entryOfSkin(scene.GetSkinCount(), UINT32_MAX);
 	uint32_t droppedInfluences = 0;
+	static const Scene::Skin noSkin = {};
 	for (size_t n = 0; n < nodeCount; ++n)
 	{
-		if (skinOfNode[n] < 0)
+		const bool skinned = skinOfNode[n] >= 0;
+		const uint32_t targetCount = morphTargetsOfNode[n];
+		if (!skinned && targetCount == 0)
 		{
 			continue;
 		}
-		const Scene::Skin &skin = scene.GetSkin(skinOfNode[n]);
-		uint32_t &skinEntry = entryOfSkin[skinOfNode[n]];
-		if (skinEntry == UINT32_MAX)
+		uint32_t morphSet = Animation::kNone;
+		if (targetCount > 0)
+		{
+			morphSet = static_cast<uint32_t>(morphSets_.size());
+			Animation::MorphSet &set = morphSets_.emplace_back();
+			set.node = animatedOfNode[n];
+			set.firstWeight = static_cast<uint32_t>(morphWeights_.size());
+			set.weightCount = targetCount;
+			morphWeights_.insert(morphWeights_.end(), morphRestWeights[n].begin(), morphRestWeights[n].end());
+		}
+		const Scene::Skin &skin = skinned ? scene.GetSkin(skinOfNode[n]) : noSkin;
+		uint32_t unusedEntry = Animation::kNone;
+		uint32_t &skinEntry = skinned ? entryOfSkin[skinOfNode[n]] : unusedEntry;
+		if (skinned && skinEntry == UINT32_MAX)
 		{
 			skinEntry = static_cast<uint32_t>(skins_.size());
 			Animation::Skin &entry = skins_.emplace_back();
@@ -2268,6 +2432,7 @@ void RenderGPUScene::BuildAnimation(const Scene::GLTFScene &scene, const std::ve
 		const MeshGPUDesc &meshDesc = meshDescs[source.GetMeshIndex()];
 		const uint32_t jointCount = static_cast<uint32_t>(skin.joints.size());
 		uint32_t vertices = 0;
+		size_t deltas = 0;
 		for (uint32_t k = 0; k < meshDesc.primitiveCount; ++k)
 		{
 			const Scene::Primitive &primitive = mesh.GetPrimitives()[k];
@@ -2281,7 +2446,40 @@ void RenderGPUScene::BuildAnimation(const Scene::GLTFScene &scene, const std::ve
 			entry.primitive = meshDesc.primitiveOffset + k;
 			entry.firstVertex = static_cast<uint32_t>(skinInfluences_.size());
 			entry.vertexCount = primitiveDescs[entry.primitive].vertexCount;
+			entry.morphSet = morphSet;
+			entry.firstTarget = static_cast<uint32_t>(morphTargets_.size());
 			vertices += entry.vertexCount;
+
+			// Each target's deltas, only where it moves the vertex.
+			for (uint32_t t = 0; t < targetCount; ++t)
+			{
+				Animation::MorphTarget &target = morphTargets_.emplace_back();
+				target.firstDelta = static_cast<uint32_t>(morphDeltas_.size());
+				const float *positions = primitive.GetMorphPositions().data() + static_cast<size_t>(t) * entry.vertexCount * 3;
+				const float *normals = primitive.GetMorphNormals().data() + static_cast<size_t>(t) * entry.vertexCount * 3;
+				for (uint32_t v = 0; v < entry.vertexCount; ++v)
+				{
+					const float *p = positions + static_cast<size_t>(v) * 3;
+					const float *nm = normals + static_cast<size_t>(v) * 3;
+					if (p[0] == 0.0f && p[1] == 0.0f && p[2] == 0.0f && nm[0] == 0.0f && nm[1] == 0.0f && nm[2] == 0.0f)
+					{
+						continue;
+					}
+					Animation::MorphDelta &delta = morphDeltas_.emplace_back();
+					delta.vertex = v;
+					std::copy_n(p, 3, delta.position);
+					std::copy_n(nm, 3, delta.normal);
+				}
+				target.deltaCount = static_cast<uint32_t>(morphDeltas_.size()) - target.firstDelta;
+				deltas += target.deltaCount;
+			}
+
+			if (!skinned)
+			{
+				// Only morphed: the influences keep the vertex tables in step, and are never read.
+				skinInfluences_.resize(skinInfluences_.size() + entry.vertexCount, Animation::VertexInfluence{});
+				continue;
+			}
 
 			const std::vector<uint16_t> &joints = primitive.GetJoints();
 			const std::vector<float> &weights = primitive.GetWeights();
@@ -2304,7 +2502,23 @@ void RenderGPUScene::BuildAnimation(const Scene::GLTFScene &scene, const std::ve
 				}
 			}
 		}
-		logi("GPUScene: skin '{}' deforms node '{}': {} joint(s), {} vertices", skin.name, source.GetName(), jointCount, vertices);
+		if (skinned)
+		{
+			logi("GPUScene: skin '{}' deforms node '{}': {} joint(s), {} vertices",
+				 skin.name,
+				 source.GetName(),
+				 jointCount,
+				 vertices);
+		}
+		if (targetCount > 0)
+		{
+			logi("GPUScene: {} morph target(s) deform node '{}'{}: {} vertices, {} delta(s)",
+				 targetCount,
+				 source.GetName(),
+				 weightsTargeted[n] ? ", animated" : "",
+				 vertices,
+				 deltas);
+		}
 	}
 	if (droppedInfluences > 0)
 	{
@@ -2409,7 +2623,25 @@ void RenderGPUScene::BuildAnimation(const Scene::GLTFScene &scene, const std::ve
 		uint32_t channels = 0;
 		for (const Scene::AnimationChannel &channel: animation.GetChannels())
 		{
-			if (!targeted[channel.node])
+			if (channel.path == Scene::AnimationPath::Weights)
+			{
+				const uint32_t targetCount = morphTargetsOfNode[channel.node];
+				if (targetCount == 0)
+				{
+					continue;
+				}
+				if (channel.components != targetCount)
+				{
+					logw("GPUScene: animation '{}' gives {} weight(s) per key for node '{}', which has {} morph "
+						 "target(s), so the channel is left out",
+						 animation.GetName(),
+						 channel.components,
+						 scene.GetInstance(channel.node).GetName(),
+						 targetCount);
+					continue;
+				}
+			}
+			else if (!targeted[channel.node])
 			{
 				continue;
 			}
@@ -2417,6 +2649,7 @@ void RenderGPUScene::BuildAnimation(const Scene::GLTFScene &scene, const std::ve
 			entry.node = animatedOfNode[channel.node];
 			entry.path = channel.path;
 			entry.interpolation = channel.interpolation;
+			entry.components = channel.components;
 			entry.keyCount = static_cast<uint32_t>(channel.times.size());
 			entry.firstTime = static_cast<uint32_t>(animationTimes_.size());
 			entry.firstValue = static_cast<uint32_t>(animationValues_.size());
@@ -2482,10 +2715,11 @@ void RenderGPUScene::PrepareAnimation()
 
 	if (!animatedNodes_.empty())
 	{
-		logi("GPUScene: {} animation channel(s) and {} skin(s) pose {} node(s), {} of them instances; {} skinned "
-			 "primitive(s) with {} vertices",
+		logi("GPUScene: {} animation channel(s), {} skin(s) and {} morphed mesh(es) pose {} node(s), {} of them "
+			 "instances; {} skinned or morphed primitive(s) with {} vertices",
 			 animationChannels_.size(),
 			 skins_.size(),
+			 morphSets_.size(),
 			 animatedNodes_.size(),
 			 dynamicInstances_.size(),
 			 skinnedPrimitives_.size(),

@@ -93,7 +93,7 @@ static float QueryDisplayPeakNits(void *hwnd)
 //constexpr const char *kDefaultScenePath = "h:\\AncientCathedral.glb";
 //constexpr const char *kDefaultScenePath = "h:\\DarkFantasyChurch.glb";
 //constexpr const char *kDefaultScenePath = "h:\\SubwayStation.glb";
-//constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor_Full.gltf";
+constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor_Full.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\DirtyGlass.glb";
 //constexpr const char *kDefaultScenePath = "H:\\PineForest\\PineForest.gltf";
 
@@ -541,6 +541,8 @@ int Run(const char *scenePath)
 	settings.animation.skinCount = animator.GetSkinCount();
 	settings.animation.jointCount = animator.GetJointCount();
 	settings.animation.skinnedVertices = animator.GetSkinnedVertexCount();
+	settings.animation.morphedMeshes = animator.GetMorphSetCount();
+	settings.animation.morphTargets = animator.GetMorphTargetCount();
 	if (renderContext->GetUseHDR())
 	{
 		const float peakNits = QueryDisplayPeakNits(window.GetNativeWindow());

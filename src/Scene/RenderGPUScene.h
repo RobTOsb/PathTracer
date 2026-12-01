@@ -114,7 +114,7 @@ public:
 	// next AddAccelerationStructurePasses. The cameras and punctual lights on posed nodes follow at once.
 	void ApplyAnimationPose(const Animation::Pose &pose);
 
-	// Primitives a skin deforms, which keep a BLAS of their own that is rebuilt for every new pose.
+	// Primitives a skin or morph targets deform, which keep a BLAS of their own that is rebuilt for every new pose.
 	uint32_t GetSkinnedPrimitiveCount() const
 	{
 		return static_cast<uint32_t>(skinnedPrimitives_.size());
@@ -818,7 +818,13 @@ private:
 	std::vector<Animation::Skin> skins_;
 	std::vector<Animation::Joint> skinJoints_;
 	std::vector<Animation::SkinnedPrimitive> skinnedPrimitives_; // in instance order
-	std::vector<Animation::VertexInfluence> skinInfluences_;
+	std::vector<Animation::VertexInfluence> skinInfluences_; // per skinned vertex, unused (zero) where only morphed
+	// The morph targets of the morphed meshes: per mesh node its weights at rest, per primitive its targets, and per
+	// target the vertices it moves (only those, as most targets move a small part of the mesh).
+	std::vector<Animation::MorphSet> morphSets_;
+	std::vector<float> morphWeights_;
+	std::vector<Animation::MorphTarget> morphTargets_;
+	std::vector<Animation::MorphDelta> morphDeltas_;
 	// Per skinned vertex, from the staged vertices: its bind pose for the animation system, and its row as the vertex
 	// buffer holds it, which ApplyAnimationPose moves to the pose and AddAccelerationStructurePasses uploads.
 	std::vector<Animation::SkinVertex> skinBindVertices_;

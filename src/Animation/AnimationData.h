@@ -21,7 +21,7 @@ namespace Animation
 	inline constexpr uint32_t kMaxInfluences = 4;
 
 	// A node the animation system poses: one a channel moves, a parent of one, a skin's joint or its anchor, or a
-	// skinned mesh's node. The table lists every node after its parent.
+	// skinned or morphed mesh's node. The table lists every node after its parent.
 	struct Node
 	{
 		uint32_t parent; // into the node table, or kNone for a parent that is never posed (its world is parentMatrix)
@@ -37,9 +37,10 @@ namespace Animation
 	// A glTF animation channel, its keys in AnimationData::times and ::values (see Scene::SampleAnimation).
 	struct Channel
 	{
-		uint32_t node; // into the node table
+		uint32_t node; // into the node table; for weights, a node with a morph set
 		Scene::AnimationPath path;
 		Scene::AnimationInterpolation interpolation;
+		uint32_t components; // per key value: Scene::AnimationPathComponents, or the morph set's weight count
 		uint32_t keyCount;
 		uint32_t firstTime;
 		uint32_t firstValue;
@@ -60,14 +61,40 @@ namespace Animation
 		float inverseBind[12]; // from the mesh's bind pose into the joint's space
 	};
 
-	// A run of vertices a skin deforms: one primitive of a skinned mesh.
+	// The morph target weights of one mesh's node, which its weights channels animate.
+	struct MorphSet
+	{
+		uint32_t node; // into the node table
+		uint32_t firstWeight; // into AnimationData::morphWeights (the weights at rest) and Pose::morphWeights
+		uint32_t weightCount; // one per morph target of each of the mesh's primitives
+	};
+
+	// One morph target of a primitive: the vertices it moves, its deltas at [firstDelta, firstDelta + deltaCount).
+	struct MorphTarget
+	{
+		uint32_t firstDelta;
+		uint32_t deltaCount;
+	};
+
+	struct MorphDelta
+	{
+		uint32_t vertex; // within the primitive
+		float position[3];
+		float normal[3];
+	};
+
+	// A run of vertices that deforms: one primitive of a skinned mesh, a morphed one, or both. Morph targets move the
+	// bind vertices first, in the mesh's space, then the skin moves them to its anchor's. Without a skin the vertices
+	// stay in the mesh's space, and the mesh's node places the instance as usual.
 	struct SkinnedPrimitive
 	{
-		uint32_t skin; // into the skin table
+		uint32_t skin; // into the skin table, or kNone
 		uint32_t instance; // the scene instance it is drawn with, which the pose places at the skin's anchor
 		uint32_t primitive; // the scene's own name for the vertices (the GPU scene's primitive desc), carried through
 		uint32_t firstVertex; // into the influence and bind vertex tables, and the pose's skinned vertices
 		uint32_t vertexCount;
+		uint32_t morphSet; // into the morph set table, or kNone
+		uint32_t firstTarget; // into the morph target table, the set's weightCount of them
 	};
 
 	struct VertexInfluence
@@ -96,6 +123,10 @@ namespace Animation
 		std::span<const SkinnedPrimitive> skinnedPrimitives;
 		std::span<const VertexInfluence> influences; // per skinned vertex
 		std::span<const SkinVertex> bindVertices; // per skinned vertex, in the mesh's space
+		std::span<const MorphSet> morphSets;
+		std::span<const float> morphWeights; // the morph sets' weights at rest
+		std::span<const MorphTarget> morphTargets;
+		std::span<const MorphDelta> morphDeltas;
 	};
 
 	// Where a pose puts a scene instance.
@@ -112,7 +143,9 @@ namespace Animation
 		std::vector<Matrix3x4> nodeWorlds; // per node of the table
 		// Every scene instance a node places, or a skin (at its anchor), in node then skinned primitive order.
 		std::vector<InstancePlacement> instances;
-		// Per skinned vertex, in its skin's anchor space.
+		// Per skinned vertex, in its skin's anchor space (its mesh's space when only morphed).
 		std::vector<SkinVertex> skinnedVertices;
+		// Per weight of every morph set (MorphSet::firstWeight).
+		std::vector<float> morphWeights;
 	};
 } // namespace Animation

@@ -323,6 +323,16 @@ namespace
 				CountRow("Skinned primitives", scene.GetSkinnedPrimitiveCount());
 				CountRow("Skinned vertices", animation.skinnedVertices);
 			}
+			if (animation.morphedMeshes > 0)
+			{
+				CountRow("Morphed meshes", animation.morphedMeshes);
+				CountRow("Morph targets", animation.morphTargets);
+				if (animation.skinCount == 0)
+				{
+					CountRow("Morphed primitives", scene.GetSkinnedPrimitiveCount());
+					CountRow("Morphed vertices", animation.skinnedVertices);
+				}
+			}
 			if (scene.GetSceneCameraCount() > 0)
 			{
 				CountRow("Cameras", scene.GetSceneCameraCount());
@@ -881,10 +891,18 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		{
 			ImGui::Text("%u skin(s), %u joint(s), %u skinned vertices", animation.skinCount, animation.jointCount,
 						animation.skinnedVertices);
-			ImGui::Text("Pose %.2f ms on the CPU, %.2f ms of it skinning", animation.evaluateMs, animation.skinningMs);
+		}
+		if (animation.morphedMeshes > 0)
+		{
+			ImGui::Text("%u morphed mesh(es), %u morph target(s)", animation.morphedMeshes, animation.morphTargets);
+		}
+		if (animation.skinCount > 0 || animation.morphedMeshes > 0)
+		{
+			ImGui::Text("Pose %.2f ms on the CPU, %.2f ms of it deforming", animation.evaluateMs, animation.skinningMs);
 		}
 		ImGui::Checkbox("Play", &animation.play);
-		ImGui::SetItemTooltip(animation.skinCount > 0 ? "Rebuilds the TLAS and the skinned meshes' BLASes every frame"
+		ImGui::SetItemTooltip(animation.skinCount > 0 || animation.morphedMeshes > 0
+									  ? "Rebuilds the TLAS and the deforming meshes' BLASes every frame"
 													  : "Rebuilds the TLAS every frame");
 		ImGui::SliderFloat("Playback speed", &animation.speed, 0.0f, 4.0f, "%.2fx");
 		ImGui::SliderFloat("Time", &animation.seconds, 0.0f, animation.duration, "%.2f s");
