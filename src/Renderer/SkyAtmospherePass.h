@@ -1,7 +1,5 @@
 #pragma once
 
-#include "RenderPass.h"
-
 #include "RenderContext.h"
 #include "RenderGraph.h"
 
@@ -15,22 +13,23 @@ namespace rg
 }
 
 class Camera;
+class FrameGraph;
 class RenderGPUScene;
 struct AtmosphereSettings;
 struct RenderSettings;
 
-class SkyAtmospherePass final : public RenderPass
+class SkyAtmospherePass
 {
 public:
 	SkyAtmospherePass(RenderContext *renderContext,
 					  const RenderGPUScene &scene,
 					  const Camera &camera,
 					  const RenderSettings &settings);
-	~SkyAtmospherePass() override;
+	~SkyAtmospherePass();
 
 	// The LUTs that changed, the sky-view LUT and scene lighting, the clouds' textures and the sky importance
 	// pyramid, one graph pass per dispatch.
-	void AddPasses(FrameGraph &frame) override;
+	void AddPasses(FrameGraph &frame);
 
 	// Attaches what a ray tracing pass reads of this frame's sky: the LUTs and scene lighting while the sky is on,
 	// the clouds' textures while they are, and the sky importance pyramid while it is built.
@@ -85,7 +84,7 @@ public:
 		float3 mieScattering;
 		float3 extinction;
 	};
-	
+
 	SceneAir GetSceneAir() const;
 
 	// The Earth of the paper's reference implementation, with the settings' scales applied.
@@ -102,8 +101,15 @@ private:
 							 uint depth = 1) const;
 	CloudParameters MakeCloudParameters() const;
 	// Declared every frame the clouds are on; dispatches only with generate.
-	void AddCloudNoisePass(FrameGraph &frame, const char *name, PipelineHandle pipeline, ResourceHandle texture,
-						   const char *debugName, const char *output, uint groupsX, uint groupsY, uint groupsZ,
+	void AddCloudNoisePass(FrameGraph &frame,
+						   const char *name,
+						   PipelineHandle pipeline,
+						   ResourceHandle texture,
+						   const char *debugName,
+						   const char *output,
+						   uint groupsX,
+						   uint groupsY,
+						   uint groupsZ,
 						   bool generate);
 
 	RenderContext *renderContext_ = nullptr;

@@ -1,6 +1,5 @@
 #include "LensFlarePass.h"
 
-#include "BloomPass.h"
 #include "Camera.h"
 #include "FrameGraph.h"
 #include "Scene/LightTreeBuilder.h"
@@ -46,22 +45,22 @@ namespace
 
 	// Angenieux double Gauss 50 mm (LensFlareFramework's double-gauss-angenieux; heights there are diameters).
 	constexpr LensRow kAngenieux[] = {
-		{ 82.06f, 5.495f, 1.673f, 27.0f, 32.2f },	{ 279.64f, 0.115f, 1.0f, 27.0f, 0.0f },
-		{ 50.06f, 5.725f, 1.670f, 25.5f, 47.1f },	{ 106.77f, 0.115f, 1.0f, 25.5f, 0.0f },
-		{ 29.02f, 11.475f, 1.691f, 20.5f, 54.7f },	{ 1275.5f, 1.29f, 1.673f, 20.5f, 32.2f },
-		{ 16.195f, 7.83f, 1.0f, 13.5f, 0.0f },		{ 0.0f, 7.5f, 0.0f, 12.75f, 0.0f },
-		{ -20.21f, 1.37f, 1.699f, 12.5f, 30.1f },	{ 96.49f, 13.96f, 1.620f, 18.0f, 60.3f },
-		{ -27.765f, 0.115f, 1.0f, 18.0f, 0.0f },	{ 96.49f, 3.99f, 1.691f, 17.5f, 54.7f },
-		{ -112.64f, 0.115f, 1.0f, 17.5f, 0.0f },	{ 87.55f, 4.24f, 1.691f, 17.5f, 54.7f },
+		{ 82.06f, 5.495f, 1.673f, 27.0f, 32.2f },  { 279.64f, 0.115f, 1.0f, 27.0f, 0.0f },
+		{ 50.06f, 5.725f, 1.670f, 25.5f, 47.1f },  { 106.77f, 0.115f, 1.0f, 25.5f, 0.0f },
+		{ 29.02f, 11.475f, 1.691f, 20.5f, 54.7f }, { 1275.5f, 1.29f, 1.673f, 20.5f, 32.2f },
+		{ 16.195f, 7.83f, 1.0f, 13.5f, 0.0f },	   { 0.0f, 7.5f, 0.0f, 12.75f, 0.0f },
+		{ -20.21f, 1.37f, 1.699f, 12.5f, 30.1f },  { 96.49f, 13.96f, 1.620f, 18.0f, 60.3f },
+		{ -27.765f, 0.115f, 1.0f, 18.0f, 0.0f },   { 96.49f, 3.99f, 1.691f, 17.5f, 54.7f },
+		{ -112.64f, 0.115f, 1.0f, 17.5f, 0.0f },   { 87.55f, 4.24f, 1.691f, 17.5f, 54.7f },
 		{ -101.77f, 27.871f, 1.0f, 17.5f, 0.0f },
 	};
 
 	// Heliar 100 mm (Tronnier; LensFlareFramework's heliar-tronnier). Its seventh surface is flat glass.
 	constexpr LensRow kHeliar[] = {
-		{ 30.81f, 7.7f, 1.652f, 29.0f, 58.57f },  { -89.35f, 1.85f, 1.603f, 29.0f, 38.03f },
-		{ 580.38f, 3.52f, 1.0f, 29.0f, 0.0f },	  { -80.63f, 1.85f, 1.643f, 24.6f, 47.74f },
-		{ 28.34f, 4.18f, 1.0f, 24.0f, 0.0f },	  { 0.0f, 3.0f, 0.0f, 23.2f, 0.0f },
-		{ 0.0f, 1.85f, 1.581f, 24.6f, 40.98f },	  { 32.19f, 7.27f, 1.694f, 24.6f, 53.2f },
+		{ 30.81f, 7.7f, 1.652f, 29.0f, 58.57f }, { -89.35f, 1.85f, 1.603f, 29.0f, 38.03f },
+		{ 580.38f, 3.52f, 1.0f, 29.0f, 0.0f },	 { -80.63f, 1.85f, 1.643f, 24.6f, 47.74f },
+		{ 28.34f, 4.18f, 1.0f, 24.0f, 0.0f },	 { 0.0f, 3.0f, 0.0f, 23.2f, 0.0f },
+		{ 0.0f, 1.85f, 1.581f, 24.6f, 40.98f },	 { 32.19f, 7.27f, 1.694f, 24.6f, 53.2f },
 		{ -52.99f, 82.857f, 1.0f, 24.6f, 0.0f },
 	};
 
@@ -91,66 +90,66 @@ namespace
 	// Nikon 28-75 mm zoom at its wide end (Grenier's PhysicallyBasedLensFlare, whose heights are semi-apertures).
 	// Abbe numbers are of catalogue glasses with the same indices.
 	constexpr LensRow kNikon28[] = {
-		{ 72.747f, 2.3f, 1.60300f, 58.0f, 65.4f },		{ 37.0f, 13.0f, 1.0f, 58.0f, 0.0f },
-		{ -172.809f, 2.1f, 1.58913f, 52.4f, 61.2f },	{ 39.894f, 1.0f, 1.0f, 52.4f, 0.0f },
-		{ 49.82f, 4.4f, 1.86074f, 40.0f, 23.1f },		{ 74.75f, 53.142f, 1.0f, 40.0f, 0.0f },
-		{ 63.402f, 1.6f, 1.86074f, 32.2f, 23.1f },		{ 37.53f, 8.6f, 1.51680f, 32.2f, 64.2f },
-		{ -75.887f, 1.6f, 1.80458f, 32.0f, 25.5f },		{ -97.792f, 7.063f, 1.0f, 33.0f, 0.0f },
-		{ 96.034f, 3.6f, 1.62041f, 36.0f, 60.3f },		{ 261.743f, 0.1f, 1.0f, 36.0f, 0.0f },
-		{ 54.262f, 6.0f, 1.69680f, 36.0f, 55.5f },		{ -5995.277f, 1.532f, 1.0f, 36.0f, 0.0f },
-		{ 0.0f, 2.8f, 0.0f, 14.0f, 0.0f },				{ -74.414f, 2.2f, 1.90265f, 26.0f, 35.7f },
-		{ -62.929f, 1.45f, 1.51680f, 26.0f, 64.2f },	{ 121.38f, 2.5f, 1.0f, 26.2f, 0.0f },
-		{ -85.723f, 1.4f, 1.49782f, 26.0f, 82.6f },		{ 31.093f, 2.6f, 1.80458f, 26.2f, 25.5f },
-		{ 84.758f, 16.889f, 1.0f, 26.0f, 0.0f },		{ 459.69f, 1.4f, 1.86074f, 30.0f, 23.1f },
-		{ 40.24f, 7.3f, 1.49782f, 30.0f, 82.6f },		{ -49.771f, 0.1f, 1.0f, 30.4f, 0.0f },
-		{ 62.369f, 7.0f, 1.67025f, 32.0f, 57.6f },		{ -76.454f, 5.2f, 1.0f, 32.0f, 0.0f },
-		{ -32.524f, 2.0f, 1.80454f, 34.0f, 39.6f },		{ -50.194f, 39.683f, 1.0f, 34.0f, 0.0f },
+		{ 72.747f, 2.3f, 1.60300f, 58.0f, 65.4f },	 { 37.0f, 13.0f, 1.0f, 58.0f, 0.0f },
+		{ -172.809f, 2.1f, 1.58913f, 52.4f, 61.2f }, { 39.894f, 1.0f, 1.0f, 52.4f, 0.0f },
+		{ 49.82f, 4.4f, 1.86074f, 40.0f, 23.1f },	 { 74.75f, 53.142f, 1.0f, 40.0f, 0.0f },
+		{ 63.402f, 1.6f, 1.86074f, 32.2f, 23.1f },	 { 37.53f, 8.6f, 1.51680f, 32.2f, 64.2f },
+		{ -75.887f, 1.6f, 1.80458f, 32.0f, 25.5f },	 { -97.792f, 7.063f, 1.0f, 33.0f, 0.0f },
+		{ 96.034f, 3.6f, 1.62041f, 36.0f, 60.3f },	 { 261.743f, 0.1f, 1.0f, 36.0f, 0.0f },
+		{ 54.262f, 6.0f, 1.69680f, 36.0f, 55.5f },	 { -5995.277f, 1.532f, 1.0f, 36.0f, 0.0f },
+		{ 0.0f, 2.8f, 0.0f, 14.0f, 0.0f },			 { -74.414f, 2.2f, 1.90265f, 26.0f, 35.7f },
+		{ -62.929f, 1.45f, 1.51680f, 26.0f, 64.2f }, { 121.38f, 2.5f, 1.0f, 26.2f, 0.0f },
+		{ -85.723f, 1.4f, 1.49782f, 26.0f, 82.6f },	 { 31.093f, 2.6f, 1.80458f, 26.2f, 25.5f },
+		{ 84.758f, 16.889f, 1.0f, 26.0f, 0.0f },	 { 459.69f, 1.4f, 1.86074f, 30.0f, 23.1f },
+		{ 40.24f, 7.3f, 1.49782f, 30.0f, 82.6f },	 { -49.771f, 0.1f, 1.0f, 30.4f, 0.0f },
+		{ 62.369f, 7.0f, 1.67025f, 32.0f, 57.6f },	 { -76.454f, 5.2f, 1.0f, 32.0f, 0.0f },
+		{ -32.524f, 2.0f, 1.80454f, 34.0f, 39.6f },	 { -50.194f, 39.683f, 1.0f, 34.0f, 0.0f },
 	};
 
 	// The zooms of LensFlareFramework (canon-zoom-*, nikon-zoom-*, itoh-zoom-*): one prescription each, with the
 	// gaps that move between the zoom positions patched in by LensDesign::gaps.
 	constexpr LensRow kCanonZoom[] = {
-		{ 311.919f, 2.8f, 1.7495f, 38.0f, 35.0f },	 { 118.63f, 0.42f, 1.0f, 38.0f, 0.0f },
-		{ 128.135f, 8.68f, 1.497f, 38.0f, 81.6f },	 { -263.46f, 0.1f, 1.0f, 38.0f, 0.0f },
-		{ 79.501f, 5.72f, 1.497f, 35.0f, 81.6f },	 { 203.191f, 8.78f, 1.0f, 35.0f, 0.0f },
-		{ 54.391f, 2.2f, 1.847f, 28.0f, 23.8f },	 { 45.859f, 1.13f, 1.0f, 28.0f, 0.0f },
-		{ 51.927f, 8.55f, 1.487f, 28.0f, 70.2f },	 { 5099.3f, 1.64f, 1.0f, 28.0f, 0.0f },
-		{ -488.6f, 1.4f, 1.804f, 18.0f, 46.6f },	 { 35.39f, 5.88f, 1.0f, 18.0f, 0.0f },
-		{ -78.125f, 1.4f, 1.487f, 18.0f, 70.2f },	 { 38.137f, 4.97f, 1.847f, 18.0f, 23.9f },
-		{ 417.478f, 2.65f, 1.0f, 18.0f, 0.0f },		 { -66.802f, 1.4f, 1.729f, 18.0f, 54.7f },
-		{ -3363.0f, 30.32f, 1.0f, 18.0f, 0.0f },	 { 247.12f, 3.49f, 1.697f, 19.0f, 55.5f },
-		{ -99.902f, 0.15f, 1.0f, 19.0f, 0.0f },		 { -189.99f, 4.77f, 1.497f, 19.0f, 81.6f },
-		{ -40.553f, 1.45f, 1.834f, 19.0f, 37.2f },	 { -76.277f, 14.7f, 1.0f, 19.0f, 0.0f },
-		{ 58.421f, 3.53f, 1.804f, 21.0f, 46.6f },	 { 133.262f, 3.0f, 1.0f, 21.0f, 0.0f },
-		{ 0.0f, 0.24f, 0.0f, 21.0f, 0.0f },			 { 34.132f, 6.35f, 1.497f, 21.0f, 81.6f },
-		{ 2256.763f, 3.72f, 1.620f, 21.0f, 36.3f },	 { 31.519f, 28.17f, 1.0f, 21.0f, 0.0f },
-		{ 132.947f, 5.9f, 1.517f, 21.0f, 52.4f },	 { -77.546f, 13.94f, 1.0f, 21.0f, 0.0f },
-		{ -39.485f, 1.8f, 1.834f, 21.0f, 37.2f },	 { -95.683f, 0.15f, 1.0f, 21.0f, 0.0f },
-		{ 147.644f, 3.62f, 1.743f, 21.0f, 49.3f },	 { -205.76f, 54.5f, 1.0f, 21.0f, 0.0f },
+		{ 311.919f, 2.8f, 1.7495f, 38.0f, 35.0f },	{ 118.63f, 0.42f, 1.0f, 38.0f, 0.0f },
+		{ 128.135f, 8.68f, 1.497f, 38.0f, 81.6f },	{ -263.46f, 0.1f, 1.0f, 38.0f, 0.0f },
+		{ 79.501f, 5.72f, 1.497f, 35.0f, 81.6f },	{ 203.191f, 8.78f, 1.0f, 35.0f, 0.0f },
+		{ 54.391f, 2.2f, 1.847f, 28.0f, 23.8f },	{ 45.859f, 1.13f, 1.0f, 28.0f, 0.0f },
+		{ 51.927f, 8.55f, 1.487f, 28.0f, 70.2f },	{ 5099.3f, 1.64f, 1.0f, 28.0f, 0.0f },
+		{ -488.6f, 1.4f, 1.804f, 18.0f, 46.6f },	{ 35.39f, 5.88f, 1.0f, 18.0f, 0.0f },
+		{ -78.125f, 1.4f, 1.487f, 18.0f, 70.2f },	{ 38.137f, 4.97f, 1.847f, 18.0f, 23.9f },
+		{ 417.478f, 2.65f, 1.0f, 18.0f, 0.0f },		{ -66.802f, 1.4f, 1.729f, 18.0f, 54.7f },
+		{ -3363.0f, 30.32f, 1.0f, 18.0f, 0.0f },	{ 247.12f, 3.49f, 1.697f, 19.0f, 55.5f },
+		{ -99.902f, 0.15f, 1.0f, 19.0f, 0.0f },		{ -189.99f, 4.77f, 1.497f, 19.0f, 81.6f },
+		{ -40.553f, 1.45f, 1.834f, 19.0f, 37.2f },	{ -76.277f, 14.7f, 1.0f, 19.0f, 0.0f },
+		{ 58.421f, 3.53f, 1.804f, 21.0f, 46.6f },	{ 133.262f, 3.0f, 1.0f, 21.0f, 0.0f },
+		{ 0.0f, 0.24f, 0.0f, 21.0f, 0.0f },			{ 34.132f, 6.35f, 1.497f, 21.0f, 81.6f },
+		{ 2256.763f, 3.72f, 1.620f, 21.0f, 36.3f }, { 31.519f, 28.17f, 1.0f, 21.0f, 0.0f },
+		{ 132.947f, 5.9f, 1.517f, 21.0f, 52.4f },	{ -77.546f, 13.94f, 1.0f, 21.0f, 0.0f },
+		{ -39.485f, 1.8f, 1.834f, 21.0f, 37.2f },	{ -95.683f, 0.15f, 1.0f, 21.0f, 0.0f },
+		{ 147.644f, 3.62f, 1.743f, 21.0f, 49.3f },	{ -205.76f, 54.5f, 1.0f, 21.0f, 0.0f },
 	};
 	constexpr LensRow kNikonZoom[] = {
-		{ 148.57f, 5.0f, 1.564f, 32.2f, 60.7f },	 { -479.279f, 0.357f, 1.0f, 32.2f, 0.0f },
-		{ 192.855f, 6.286f, 1.589f, 31.0f, 61.2f },	 { -134.999f, 2.214f, 1.805f, 31.0f, 25.4f },
-		{ -874.852f, 1.86f, 1.0f, 30.5f, 0.0f },	 { -285.712f, 3.893f, 1.755f, 19.0f, 27.5f },
-		{ -44.764f, 1.036f, 1.517f, 19.0f, 64.2f },	 { 59.357f, 5.357f, 1.0f, 19.0f, 0.0f },
-		{ -45.071f, 1.25f, 1.589f, 16.0f, 61.2f },	 { 166.174f, 36.928f, 1.0f, 16.0f, 0.0f },
-		{ 164.284f, 5.0f, 1.658f, 15.0f, 57.3f },	 { -33.928f, 1.036f, 1.795f, 15.0f, 28.4f },
-		{ -85.047f, 16.55f, 1.0f, 15.0f, 0.0f },	 { 30.464f, 5.357f, 1.670f, 16.7f, 57.5f },
-		{ 162.202f, 3.071f, 1.0f, 16.3f, 0.0f },	 { -374.997f, 1.786f, 1.805f, 15.2f, 25.4f },
-		{ 259.105f, 17.857f, 1.0f, 14.5f, 0.0f },	 { 0.0f, 18.0f, 0.0f, 9.4f, 0.0f },
-		{ -17.214f, 1.714f, 1.713f, 10.5f, 53.8f },	 { -30.23f, 0.286f, 1.0f, 11.5f, 0.0f },
-		{ 62.857f, 3.071f, 1.773f, 12.6f, 49.7f },	 { -466.815f, 40.08f, 1.0f, 12.6f, 0.0f },
+		{ 148.57f, 5.0f, 1.564f, 32.2f, 60.7f },	{ -479.279f, 0.357f, 1.0f, 32.2f, 0.0f },
+		{ 192.855f, 6.286f, 1.589f, 31.0f, 61.2f }, { -134.999f, 2.214f, 1.805f, 31.0f, 25.4f },
+		{ -874.852f, 1.86f, 1.0f, 30.5f, 0.0f },	{ -285.712f, 3.893f, 1.755f, 19.0f, 27.5f },
+		{ -44.764f, 1.036f, 1.517f, 19.0f, 64.2f }, { 59.357f, 5.357f, 1.0f, 19.0f, 0.0f },
+		{ -45.071f, 1.25f, 1.589f, 16.0f, 61.2f },	{ 166.174f, 36.928f, 1.0f, 16.0f, 0.0f },
+		{ 164.284f, 5.0f, 1.658f, 15.0f, 57.3f },	{ -33.928f, 1.036f, 1.795f, 15.0f, 28.4f },
+		{ -85.047f, 16.55f, 1.0f, 15.0f, 0.0f },	{ 30.464f, 5.357f, 1.670f, 16.7f, 57.5f },
+		{ 162.202f, 3.071f, 1.0f, 16.3f, 0.0f },	{ -374.997f, 1.786f, 1.805f, 15.2f, 25.4f },
+		{ 259.105f, 17.857f, 1.0f, 14.5f, 0.0f },	{ 0.0f, 18.0f, 0.0f, 9.4f, 0.0f },
+		{ -17.214f, 1.714f, 1.713f, 10.5f, 53.8f }, { -30.23f, 0.286f, 1.0f, 11.5f, 0.0f },
+		{ 62.857f, 3.071f, 1.773f, 12.6f, 49.7f },	{ -466.815f, 40.08f, 1.0f, 12.6f, 0.0f },
 	};
 	constexpr LensRow kItohZoom[] = {
-		{ 296.14f, 14.22f, 1.589f, 82.0f, 61.2f },	 { 914.14f, 0.41f, 1.0f, 82.0f, 0.0f },
-		{ 187.78f, 4.88f, 1.806f, 75.0f, 40.9f },	 { 64.23f, 30.88f, 1.0f, 52.0f, 0.0f },
-		{ 717.9f, 5.28f, 1.678f, 50.5f, 50.7f },	 { 120.23f, 18.81f, 1.0f, 50.5f, 0.0f },
-		{ 113.65f, 12.19f, 1.805f, 42.0f, 25.4f },	 { 223.46f, 59.24f, 1.0f, 42.0f, 0.0f },
-		{ 0.0f, 4.88f, 0.0f, 26.9f, 0.0f },			 { 171.17f, 28.32f, 1.806f, 35.0f, 40.9f },
-		{ -565.34f, 9.26f, 1.0f, 35.0f, 0.0f },		 { 83.77f, 10.16f, 1.808f, 33.0f, 40.9f },
-		{ 262.12f, 9.13f, 1.0f, 33.0f, 0.0f },		 { -218.78f, 15.93f, 1.847f, 32.0f, 23.9f },
-		{ 85.25f, 7.31f, 1.0f, 32.0f, 0.0f },		 { -839.85f, 9.14f, 1.516f, 32.0f, 64.1f },
-		{ -94.28f, 0.41f, 1.0f, 32.0f, 0.0f },		 { -3422.75f, 9.43f, 1.516f, 32.8f, 64.1f },
+		{ 296.14f, 14.22f, 1.589f, 82.0f, 61.2f }, { 914.14f, 0.41f, 1.0f, 82.0f, 0.0f },
+		{ 187.78f, 4.88f, 1.806f, 75.0f, 40.9f },  { 64.23f, 30.88f, 1.0f, 52.0f, 0.0f },
+		{ 717.9f, 5.28f, 1.678f, 50.5f, 50.7f },   { 120.23f, 18.81f, 1.0f, 50.5f, 0.0f },
+		{ 113.65f, 12.19f, 1.805f, 42.0f, 25.4f }, { 223.46f, 59.24f, 1.0f, 42.0f, 0.0f },
+		{ 0.0f, 4.88f, 0.0f, 26.9f, 0.0f },		   { 171.17f, 28.32f, 1.806f, 35.0f, 40.9f },
+		{ -565.34f, 9.26f, 1.0f, 35.0f, 0.0f },	   { 83.77f, 10.16f, 1.808f, 33.0f, 40.9f },
+		{ 262.12f, 9.13f, 1.0f, 33.0f, 0.0f },	   { -218.78f, 15.93f, 1.847f, 32.0f, 23.9f },
+		{ 85.25f, 7.31f, 1.0f, 32.0f, 0.0f },	   { -839.85f, 9.14f, 1.516f, 32.0f, 64.1f },
+		{ -94.28f, 0.41f, 1.0f, 32.0f, 0.0f },	   { -3422.75f, 9.43f, 1.516f, 32.8f, 64.1f },
 		{ -115.67f, 149.674f, 1.0f, 32.8f, 0.0f },
 	};
 
@@ -173,8 +172,12 @@ namespace
 		{ "Fisheye 10 mm f/4.0 (12)", kFisheye10 },
 		{ "Nikon zoom 29 mm f/4.4 (28)", kNikon28 },
 		{ "Canon zoom 72 mm f/4.8 (34)", kCanonZoom },
-		{ "Canon zoom 135 mm f/4.8 (34)", kCanonZoom, { { { 5, 26.15f }, { 9, 12.89f }, { 16, 15.72f }, { 21, 0.69f } } } },
-		{ "Canon zoom 194 mm f/4.8 (34)", kCanonZoom, { { { 5, 32.85f }, { 9, 17.23f }, { 16, 1.32f }, { 21, 4.05f } } } },
+		{ "Canon zoom 135 mm f/4.8 (34)",
+		  kCanonZoom,
+		  { { { 5, 26.15f }, { 9, 12.89f }, { 16, 15.72f }, { 21, 0.69f } } } },
+		{ "Canon zoom 194 mm f/4.8 (34)",
+		  kCanonZoom,
+		  { { { 5, 32.85f }, { 9, 17.23f }, { 16, 1.32f }, { 21, 4.05f } } } },
 		{ "Nikon zoom 57 mm f/5.4 (22)", kNikonZoom },
 		{ "Nikon zoom 93 mm f/5.9 (22)", kNikonZoom, { { { 4, 25.27f }, { 9, 19.23f }, { 12, 10.84f } } } },
 		{ "Nikon zoom 143 mm f/5.4 (22)", kNikonZoom, { { { 4, 48.678f }, { 9, 1.536f }, { 12, 5.133f } } } },
@@ -410,7 +413,8 @@ namespace
 	// Splits an emissive instance's triangle lights (indices into lights) into its separate pieces, so that each bulb
 	// of a mesh holding many gets a flare of its own at its own direction rather than one at their mean. Triangles
 	// sharing a vertex position join, then pieces whose bounds overlap join (a bulb's shell and its filament).
-	std::vector<std::vector<uint32_t>> SplitEmitter(std::span<const GpuLight> lights, const std::vector<uint32_t> &members)
+	std::vector<std::vector<uint32_t>> SplitEmitter(std::span<const GpuLight> lights,
+													const std::vector<uint32_t> &members)
 	{
 		const uint32_t count = static_cast<uint32_t>(members.size());
 		std::vector<uint32_t> parent(count);
@@ -511,12 +515,10 @@ namespace
 
 LensFlarePass::LensFlarePass(RenderContext *renderContext,
 							 const RenderGPUScene &scene,
-							 const BloomPass &bloom,
 							 ResourceHandle exposure,
 							 const Camera &camera,
 							 const RenderSettings &settings) :
-	renderContext_(renderContext), scene_(scene), bloom_(bloom), exposure_(exposure), camera_(camera),
-	settings_(settings)
+	renderContext_(renderContext), scene_(scene), exposure_(exposure), camera_(camera), settings_(settings)
 {
 	if (renderContext_ == nullptr)
 	{
@@ -877,7 +879,8 @@ void LensFlarePass::BuildCandidates()
 		emitter.flux.push_back(flux);
 		emitter.total += flux;
 	}
-	// A candidate per separate piece of each instance (one per bulb of a string of lights), so a flare sits on its bulb.
+	// A candidate per separate piece of each instance (one per bulb of a string of lights), so a flare sits on its
+	// bulb.
 	{
 		std::vector<Emitter> pieces;
 		for (const Emitter &emitter: emitters)
@@ -982,7 +985,7 @@ void LensFlarePass::BuildStarburst(int blades)
 					std::norm(field[static_cast<size_t>((y + n / 2) % n) * n + (x + n / 2) % n]);
 		}
 	}
-	
+
 	auto sample = [&](float x, float y)
 	{
 		x = std::clamp(x, 0.0f, n - 1.001f);
@@ -1126,7 +1129,7 @@ PathTracerPass::FlareVisibility LensFlarePass::GetVisibility() const
 	return visibility;
 }
 
-void LensFlarePass::AddPasses(FrameGraph &frame)
+void LensFlarePass::AddPasses(FrameGraph &frame, rg::ResourceId output)
 {
 	++frameCount_;
 	const uint64_t framesInFlight = renderContext_->GetFramesInFlight();
@@ -1208,9 +1211,9 @@ void LensFlarePass::AddPasses(FrameGraph &frame)
 	constants.flareTexelSize = float2(1.0f / flareWidth_, 1.0f / flareHeight_);
 	constants.quadCapacity = quadCapacity_;
 	constants.ghostSoftness = std::max(flare.ghostSoftness, 0.0f);
-	// The screen is the lens's own frame: its height spans the full-frame sensor's, whatever the camera's field of view.
-	// Mapped 1:1, a wide camera would put lights far outside the field the lens was designed for, where its rims clip
-	// nearly every ghost away.
+	// The screen is the lens's own frame: its height spans the full-frame sensor's, whatever the camera's field of
+	// view. Mapped 1:1, a wide camera would put lights far outside the field the lens was designed for, where its rims
+	// clip nearly every ghost away.
 	constants.fieldScale = kSensorHalfHeight / focalLength_ / constants.tanHalfFovY;
 	constants.ghostScale = std::clamp(flare.ghostSize, 0.01f, 1.0f);
 	constants.blurOffset = std::max(flare.ghostBlurOffset, 0.0f);
@@ -1226,7 +1229,6 @@ void LensFlarePass::AddPasses(FrameGraph &frame)
 	const rg::ResourceId vertices = frame.ImportBuffer(ghostVertices_, "LensFlare_GhostVertices");
 	const rg::ResourceId apertures = frame.ImportBuffer(ghostApertures_, "LensFlare_GhostApertures");
 	const rg::ResourceId quads = frame.ImportBuffer(quads_, "LensFlare_Quads");
-	const rg::ResourceId output = bloom_.GetOutput();
 
 	TextureDesc desc = {};
 	desc.width = flareWidth_;

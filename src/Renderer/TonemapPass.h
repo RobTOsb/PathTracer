@@ -1,26 +1,23 @@
 #pragma once
 
-#include "RenderPass.h"
-
 #include "RenderContext.h"
+#include "RenderGraph.h"
 
 #include <chrono>
 #include <vector>
 
-class BloomPass;
+class FrameGraph;
 struct RenderSettings;
 
-// Exposes, tone maps and sRGB-encodes the HDR radiance into an LDR target in a compute pass, then
-// copies it onto the current back buffer. The LDR target is a graph transient the size and format of
-// the back buffer, since swapchain buffers cannot be bound as UAVs.
-class TonemapPass final : public RenderPass
+class TonemapPass
 {
 public:
-	// The HDR image is bloom's output. exposure: AutoExposurePass's exposure buffer.
-	TonemapPass(RenderContext *renderContext, const BloomPass &bloom, ResourceHandle exposure, const RenderSettings &settings);
-	~TonemapPass() override;
+	// exposure: AutoExposurePass's exposure buffer.
+	TonemapPass(RenderContext *renderContext, ResourceHandle exposure, const RenderSettings &settings);
+	~TonemapPass();
 
-	void AddPasses(FrameGraph &frame) override;
+	// Tone maps hdr (bloom's output, the lens flare added) onto the back buffer.
+	void AddPasses(FrameGraph &frame, rg::ResourceId hdr);
 
 private:
 	struct FilmLutTexture
@@ -35,7 +32,6 @@ private:
 	const FilmLutTexture &GetFilmLut(int index);
 
 	RenderContext *renderContext_ = nullptr;
-	const BloomPass &bloom_;
 	ResourceHandle exposure_ = InvalidResourceHandle;
 	const RenderSettings &settings_;
 

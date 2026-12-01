@@ -1,4 +1,5 @@
 #include "Camera.h"
+#include "CpuProfiler.h"
 #include "D3D12RenderContext.h"
 #include "GLTFScene.h"
 #include "RenderContext.h"
@@ -6,20 +7,10 @@
 #include "Window.h"
 
 #include "Animation/AnimationSystem.h"
-#include "Renderer/AutoExposurePass.h"
-#include "Renderer/BloomPass.h"
-#include "Renderer/DLSSPass.h"
-#include "Renderer/FrameGenerationPass.h"
 #include "Renderer/FrameGraph.h"
-#include "Renderer/GuideViewPass.h"
-#include "Renderer/ImGuiPass.h"
-#include "Renderer/LensFlarePass.h"
-#include "Renderer/PathTracerPass.h"
-#include "Renderer/RenderPass.h"
 #include "Renderer/RenderSettings.h"
-#include "Renderer/SkyAtmospherePass.h"
+#include "Renderer/Renderer.h"
 #include "Renderer/TextureFeedbackPass.h"
-#include "Renderer/TonemapPass.h"
 #include "Scene/RenderGPUScene.h"
 #include "Streaming/TextureStreamer.h"
 
@@ -88,12 +79,12 @@ static float QueryDisplayPeakNits(void *hwnd)
 //constexpr const char *kDefaultScenePath = "h:\\landscape\\view-0.glb";
 //constexpr const char *kDefaultScenePath = "h:\\modern_apartment.glb";
 //constexpr const char *kDefaultScenePath = "h:\\LucyCheckerboard.glb";
-//constexpr const char *kDefaultScenePath = "h:\\StressTest\\StressTest.glb";
+constexpr const char *kDefaultScenePath = "h:\\StressTest\\StressTest.glb";
 //constexpr const char *kDefaultScenePath = "h:\\TheMetro.glb";
 //constexpr const char *kDefaultScenePath = "h:\\AncientCathedral.glb";
 //constexpr const char *kDefaultScenePath = "h:\\DarkFantasyChurch.glb";
 //constexpr const char *kDefaultScenePath = "h:\\SubwayStation.glb";
-constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor_Full.gltf";
+//constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor_Full.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\DirtyGlass.glb";
 //constexpr const char *kDefaultScenePath = "H:\\PineForest\\PineForest.gltf";
 
@@ -186,111 +177,6 @@ bool LoadCameraBookmark(const std::filesystem::path &path, Camera &camera, Rende
 	camera.SetOrientation(yaw, pitch);
 	settings.cameraSpeed = speed;
 	return true;
-}
-
-// What BuildPasses made, besides the passes.
-struct BuiltPasses
-{
-	// The UI's pass, which builds the UI at the start of each frame.
-	ImGuiPass *ui = nullptr;
-	// The passes at the front of the list (the sky and clouds) that run on the async compute queue when it is on,
-	// alongside the acceleration structure and light tree on graphics.
-	size_t onAsyncCompute = 0;
-	// DLSS Frame Generation can run: DLSS-RR is on, so the path tracer writes the depth and motion vectors it reads.
-	bool frameGeneration = false;
-};
-
-// Makes the passes in the order they add their graph passes.
-BuiltPasses BuildPasses(RenderContext *renderContext,
-					   Streamline &streamline,
-					   const RenderGPUScene &gpuScene,
-					   const Camera &camera,
-					   RenderSettings &settings,
-					   const rg::RenderGraph &graph,
-					   std::vector<std::unique_ptr<RenderPass>> &passes)
-{
-	passes.clear();
-
-	// The reference renders at the window's resolution without DLSS, leaving the DLSS mode for when it ends.
-	const bool reference = settings.renderMode == RenderMode::Reference;
-	uint32_t renderWidth = 0;
-	uint32_t renderHeight = 0;
-	const bool rayReconstruction = !reference && settings.dlssMode != DLSSMode::Off &&
-								   streamline.IsRayReconstructionSupported() &&
-								   streamline.GetOptimalRenderSize(settings.dlssMode,
-																   renderContext->GetWindowWidth(),
-																   renderContext->GetWindowHeight(),
-																   renderWidth,
-																   renderHeight);
-	if (rayReconstruction)
-	{
-		renderContext->SetRenderResolution(renderWidth, renderHeight);
-	}
-	else
-	{
-		if (!reference)
-		{
-			settings.dlssMode = DLSSMode::Off;
-		}
-		renderContext->SetRenderResolution(0, 0);
-	}
-	logi("Render resolution {}x{}, output {}x{}, {}",
-		 renderContext->GetRenderWidth(),
-		 renderContext->GetRenderHeight(),
-		 renderContext->GetWindowWidth(),
-		 renderContext->GetWindowHeight(),
-		 reference ? "reference" : rayReconstruction ? "DLSS-RR on" : "DLSS-RR off");
-
-	auto atmosphere = std::make_unique<SkyAtmospherePass>(renderContext, gpuScene, camera, settings);
-	auto pathTracer = std::make_unique<PathTracerPass>(
-			renderContext, gpuScene, camera, settings, *atmosphere, rayReconstruction, reference);
-	PathTracerPass &pathTracerPass = *pathTracer;
-	// The HDR image the post passes read: DLSS-RR's output, or the path tracer's, both transients of each frame's graph.
-	HdrSource radiance = [&pathTracerPass] { return pathTracerPass.GetOutput(); };
-	passes.push_back(std::move(atmosphere));
-	if (rayReconstruction)
-	{
-		auto dlss = std::make_unique<DLSSPass>(renderContext, streamline, *pathTracer, camera, settings);
-		radiance = [&dlssPass = *dlss] { return dlssPass.GetOutput(); };
-		passes.push_back(std::move(pathTracer));
-		passes.push_back(std::move(dlss));
-	}
-	else
-	{
-		passes.push_back(std::move(pathTracer));
-	}
-	auto autoExposure = std::make_unique<AutoExposurePass>(renderContext, radiance, settings);
-	const ResourceHandle exposure = autoExposure->GetExposure();
-	// The firefly filter's threshold follows the exposure of the frame before last.
-	pathTracerPass.SetExposureBuffers(autoExposure->GetTracingExposure(0), autoExposure->GetTracingExposure(1));
-	passes.push_back(std::move(autoExposure));
-	auto bloom = std::make_unique<BloomPass>(renderContext, radiance, exposure, camera, settings);
-	const BloomPass &bloomPass = *bloom;
-	passes.push_back(std::move(bloom));
-	// The lens flare adds onto bloom's output; the path tracer measures its lights after the paths.
-	auto lensFlare = std::make_unique<LensFlarePass>(renderContext, gpuScene, bloomPass, exposure, camera, settings);
-	pathTracerPass.SetFlareVisibility(lensFlare->GetVisibility());
-	passes.push_back(std::move(lensFlare));
-	passes.push_back(std::make_unique<TonemapPass>(renderContext, bloomPass, exposure, settings));
-	if (rayReconstruction)
-	{
-		passes.push_back(std::make_unique<GuideViewPass>(renderContext, pathTracerPass, settings));
-	}
-	const bool frameGeneration = rayReconstruction && streamline.IsFrameGenerationSupported();
-	auto imgui = std::make_unique<ImGuiPass>(
-			settings,
-			camera,
-			streamline,
-			frameGeneration ? std::make_unique<FrameGenerationPass>(renderContext, streamline, pathTracerPass) : nullptr,
-			gpuScene,
-			pathTracerPass,
-			graph);
-	BuiltPasses built;
-	built.ui = imgui.get();
-	built.onAsyncCompute = 1;
-	built.frameGeneration = frameGeneration;
-	passes.push_back(std::move(imgui));
-	return built;
 }
 
 // A glTF loads from the .scene file beside it when that is at least as new, and otherwise is
@@ -561,14 +447,10 @@ int Run(const char *scenePath)
 		logi("Camera restored from '{}'", bookmarkPath.string());
 	}
 
-	std::vector<std::unique_ptr<RenderPass>> passes;
-	BuiltPasses built = BuildPasses(renderContext.get(), streamline, gpuScene, camera, settings, graph, passes);
+	auto renderer = std::make_unique<Renderer>(renderContext.get(), streamline, gpuScene, camera, settings, graph);
 	// What the camera sees, for the texture streamer's next loads. Every render mode has it, so it is built once.
 	TextureStreamer &textureStreamer = gpuScene.GetTextureStreamer();
 	TextureFeedbackPass textureFeedback(renderContext.get(), gpuScene, textureStreamer, camera, settings);
-	RenderMode builtRenderMode = settings.renderMode;
-	DLSSMode builtMode = settings.dlssMode;
-	DLSSRayReconstructionPreset builtPreset = settings.rrPreset;
 
 	const std::vector<FlashingBunny> bunnies = FindBunnies(scenePath, gpuScene);
 	settings.lights.bunnyCount = static_cast<uint32_t>(bunnies.size());
@@ -590,11 +472,19 @@ int Run(const char *scenePath)
 	float3 userPosition = camera.GetPosition();
 	float userYaw = camera.GetYaw();
 	float userPitch = camera.GetPitch();
+	CpuProfiler &profiler = CpuProfiler::Get();
 	while (true)
 	{
+		profiler.BeginFrame();
 		// The frame starts with the Reflex sleep, before the input it answers is read.
-		streamline.BeginFrame();
-		if (!window.ProcessEvents())
+		{
+			CPU_SCOPE("Reflex sleep");
+			streamline.BeginFrame();
+		}
+		profiler.BeginScope("Window events");
+		const bool open = window.ProcessEvents();
+		profiler.EndScope();
+		if (!open)
 		{
 			break;
 		}
@@ -603,7 +493,10 @@ int Run(const char *scenePath)
 		lastTime = now;
 
 		// The frame loads what the feedback asked for first, then runs the logic and animation, then renders.
-		textureStreamer.Update(settings.streaming);
+		{
+			CPU_SCOPE("Texture streaming");
+			textureStreamer.Update(settings.streaming);
+		}
 		if (settings.streaming.loads + settings.streaming.evictions > 0)
 		{
 			++settings.reference.restartCount; // the reference sums the textures as they now are
@@ -611,20 +504,23 @@ int Run(const char *scenePath)
 
 		// The UI first, so that the settings it changes hold still while the frame is recorded and while the graph
 		// runs the passes' callbacks.
-		built.ui->BuildUI(renderContext.get());
-		if (settings.renderMode != builtRenderMode || settings.dlssMode != builtMode || settings.rrPreset != builtPreset)
 		{
+			CPU_SCOPE("UI");
+			renderer->BuildUI(renderContext.get());
+		}
+		if (!renderer->IsBuiltFor(settings))
+		{
+			CPU_SCOPE("Rebuild renderer");
+			// The old passes go before the new ones are made, so DLSS-RR's feature is freed before it is made again.
 			renderContext->WaitForGPUIdle();
 			streamline.FreeRayReconstruction();
-			built = BuildPasses(renderContext.get(), streamline, gpuScene, camera, settings, graph, passes);
-			builtRenderMode = settings.renderMode;
-			builtMode = settings.dlssMode;
-			builtPreset = settings.rrPreset;
+			renderer.reset();
+			renderer = std::make_unique<Renderer>(renderContext.get(), streamline, gpuScene, camera, settings, graph);
 		}
 		// Before the frame tags anything: whether ImGuiPass hands this frame to DLSS-G follows from it. Frame generation
 		// needs Reflex, so it keeps it on.
 		FrameGenerationOptions frameGeneration;
-		frameGeneration.enabled = built.frameGeneration && settings.frameGeneration;
+		frameGeneration.enabled = renderer->CanGenerateFrames() && settings.frameGeneration;
 		frameGeneration.framesToGenerate = static_cast<uint32_t>(std::max(settings.framesToGenerate, 1));
 		frameGeneration.dynamic = settings.dynamicFrameGeneration;
 		streamline.SetFrameGeneration(frameGeneration);
@@ -632,6 +528,8 @@ int Run(const char *scenePath)
 										 ? ReflexMode::LowLatency
 										 : settings.reflexMode);
 
+		// The camera, animation, flashing lights, clouds and swarms.
+		profiler.BeginScope("Simulation");
 		// Last frame's matrices, for the motion vectors.
 		camera.UpdatePreviousMatrices();
 		// A still scene camera keeps the user's view to come back to. Restoring the bookmark goes back to it.
@@ -689,6 +587,7 @@ int Run(const char *scenePath)
 			animation.seconds = duration > 0.0f ? animation.seconds - floorf(animation.seconds / duration) * duration : 0.0f;
 			if (animation.seconds != animatedSeconds)
 			{
+				CPU_SCOPE("Animation");
 				gpuScene.ApplyAnimationPose(animator.Evaluate(animation.seconds));
 				animation.evaluateMs = static_cast<float>(animator.GetEvaluateMs());
 				animation.skinningMs = static_cast<float>(animator.GetSkinningMs());
@@ -783,12 +682,19 @@ int Run(const char *scenePath)
 			}
 		}
 
+		profiler.EndScope();
+
 		streamline.MarkSimulationEnd();
 		streamline.MarkRenderSubmitStart();
-		renderContext->BeginFrame();
+		{
+			// Waits for the GPU to finish the frame that last used this frame's resources.
+			CPU_SCOPE("Frame fence wait");
+			renderContext->BeginFrame();
+		}
 
 		// After BeginFrame, which frees this frame's light buffers.
 		{
+			CPU_SCOPE("Light upload");
 			RenderGPUScene::LightTreeOptions tree;
 			tree.twoLevel = settings.lights.twoLevelTree;
 			tree.maxLeafLights = static_cast<uint32_t>(std::max(settings.lights.maxLeafLights, 1));
@@ -828,31 +734,46 @@ int Run(const char *scenePath)
 				 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 		}
 
+		profiler.BeginScope("Record graph");
 		graph.Reset();
 		FrameGraph frame(graph, *renderContext);
 		frame.backBuffer = frame.ImportTexture(renderContext->GetCurrentBackBufferHandle(), "BackBuffer");
+		// The sky and clouds on the async compute queue, alongside the acceleration structures and light tree.
 		frame.queue = settings.asyncCompute ? QueueType::Compute : QueueType::Graphics;
-		for (size_t i = 0; i < built.onAsyncCompute; ++i)
 		{
-			passes[i]->AddPasses(frame);
+			CPU_SCOPE("Sky");
+			renderer->AddSkyPasses(frame);
 		}
 		frame.queue = QueueType::Graphics;
-		gpuScene.AddAccelerationStructurePasses(frame);
+		{
+			CPU_SCOPE("Acceleration structures");
+			gpuScene.AddAccelerationStructurePasses(frame);
+		}
 		// Every light, static and dynamic, into the light tree on the GPU each frame: rebuilt whole, or its BLASes
 		// refit under a new TLAS.
-		gpuScene.AddLightPasses(frame);
+		{
+			CPU_SCOPE("Light tree");
+			gpuScene.AddLightPasses(frame);
+		}
 		if (settings.asyncCompute)
 		{
 			graph.Submit();
 		}
-		
-		for (size_t i = built.onAsyncCompute; i < passes.size(); ++i)
-		{
-			passes[i]->AddPasses(frame);
-		}
-		textureFeedback.AddPasses(frame);
 
-		if (!graph.Compile(*renderContext))
+		{
+			CPU_SCOPE("Renderer");
+			renderer->AddPasses(frame);
+		}
+		{
+			CPU_SCOPE("Texture feedback");
+			textureFeedback.AddPasses(frame);
+		}
+		profiler.EndScope();
+
+		profiler.BeginScope("Compile graph");
+		const bool compiled = graph.Compile(*renderContext);
+		profiler.EndScope();
+		if (!compiled)
 		{
 			throw std::runtime_error("Render graph: " + graph.GetError());
 		}
@@ -866,22 +787,30 @@ int Run(const char *scenePath)
 				 static_cast<double>(graph.GetTransientMemorySize()) / (1024.0 * 1024.0));
 		}
 
+		profiler.BeginScope("Execute graph");
 		renderContext->BeginProfileScope(kGpuFrameScope);
 		graph.Execute(*renderContext);
 		renderContext->EndProfileScope();
+		profiler.EndScope();
 
 		renderContext->TransitionResource(renderContext->GetCurrentBackBufferHandle(),
 										  ResourceLayout::Present,
 										  ResourceSync::None,
 										  ResourceAccess::NoAccess);
 
-		renderContext->EndGraphicsCommandList();
-		renderContext->EndFrame();
+		{
+			CPU_SCOPE("Submit");
+			renderContext->EndGraphicsCommandList();
+			renderContext->EndFrame();
+		}
 		streamline.MarkRenderSubmitEnd();
 		// With frame generation on, Streamline's swap chain queues the frame and its generated ones to present on its
 		// own queue.
 		streamline.MarkPresentStart();
-		renderContext->Present();
+		{
+			CPU_SCOPE("Present");
+			renderContext->Present();
+		}
 		streamline.MarkPresentEnd();
 		streamline.UpdateFrameGenerationState();
 

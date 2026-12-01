@@ -15,8 +15,8 @@ namespace
 	constexpr uint32_t kHistogramSize = 64;
 } // namespace
 
-AutoExposurePass::AutoExposurePass(RenderContext *renderContext, HdrSource hdrInput, const RenderSettings &settings) :
-	renderContext_(renderContext), hdrInput_(std::move(hdrInput)), settings_(settings)
+AutoExposurePass::AutoExposurePass(RenderContext *renderContext, const RenderSettings &settings) :
+	renderContext_(renderContext), settings_(settings)
 {
 	for (auto [pipeline, entryPoint]: { std::pair{ &histogramPipeline_, "CalculateHistogram" },
 										std::pair{ &exposurePipeline_, "CalculateExposure" } })
@@ -38,7 +38,8 @@ AutoExposurePass::AutoExposurePass(RenderContext *renderContext, HdrSource hdrIn
 	const uint32_t zeros[kHistogramSize] = {};
 	const float one = 1.0f;
 	const UploadBatchHandle batch = renderContext->BeginUpload();
-	auto createBuffer = [&](uint32_t count, const void *data, const char *debugName) {
+	auto createBuffer = [&](uint32_t count, const void *data, const char *debugName)
+	{
 		BufferDesc desc = {};
 		desc.sizeInBytes = count * sizeof(uint32_t);
 		desc.structureByteStride = sizeof(uint32_t);
@@ -62,7 +63,7 @@ AutoExposurePass::~AutoExposurePass()
 	}
 }
 
-void AutoExposurePass::AddPasses(FrameGraph &frame)
+void AutoExposurePass::AddPasses(FrameGraph &frame, rg::ResourceId hdrInput)
 {
 	const bool enabled = settings_.autoExposure;
 	const auto now = std::chrono::steady_clock::now();
@@ -75,7 +76,6 @@ void AutoExposurePass::AddPasses(FrameGraph &frame)
 	constants.frameTime = frameTime;
 	constants.exposureBias = exp2f(settings_.exposureEV);
 	constants.maxExposure = exp2f(settings_.maxAutoExposureEV);
-	const rg::ResourceId hdrInput = hdrInput_();
 	constants.inputBufferHandle = INVALIDDESCRIPTORHANDLE; // a transient, filled in when the histogram runs
 	constants.histogramHandle = frame.DescriptorIndex(histogram_);
 	constants.keySceneLuminanceHandle = frame.DescriptorIndex(keySceneLuminance_);
@@ -89,39 +89,40 @@ void AutoExposurePass::AddPasses(FrameGraph &frame)
 	if (enabled)
 	{
 		frame.AddPass(rg::Pass::Compute("AutoExposure/Histogram")
-									.Use(hdrInput, rg::Access::ComputeShaderReadWrite)
-									.Use(histogram, rg::Access::ComputeShaderReadWrite)
-									.Executes(
-											[this, constants, hdrInput](rg::PassContext &ctx)
-											{
-												AutoExposureConstants placed = constants;
-												placed.inputBufferHandle = ctx.rc.GetResourceViewInfo(ctx.Get(hdrInput)).descriptorIndex;
-												ctx.rc.SetComputePipeline(histogramPipeline_);
-												ctx.rc.SetCompute32BitConstants(&placed, sizeof(placed) / sizeof(uint32_t));
-												ctx.rc.Dispatch((width_ + kHistogramGroupSize - 1) / kHistogramGroupSize,
-																(height_ + kHistogramGroupSize - 1) / kHistogramGroupSize,
-																1);
-											}));
+							  .Use(hdrInput, rg::Access::ComputeShaderReadWrite)
+							  .Use(histogram, rg::Access::ComputeShaderReadWrite)
+							  .Executes(
+									  [this, constants, hdrInput](rg::PassContext &ctx)
+									  {
+										  AutoExposureConstants placed = constants;
+										  placed.inputBufferHandle =
+												  ctx.rc.GetResourceViewInfo(ctx.Get(hdrInput)).descriptorIndex;
+										  ctx.rc.SetComputePipeline(histogramPipeline_);
+										  ctx.rc.SetCompute32BitConstants(&placed, sizeof(placed) / sizeof(uint32_t));
+										  ctx.rc.Dispatch((width_ + kHistogramGroupSize - 1) / kHistogramGroupSize,
+														  (height_ + kHistogramGroupSize - 1) / kHistogramGroupSize,
+														  1);
+									  }));
 	}
 
 	frame.AddPass(rg::Pass::Compute("AutoExposure/Exposure")
-								.Use(histogram, rg::Access::ComputeShaderReadWrite)
-								.Use(keySceneLuminance, rg::Access::ComputeShaderReadWrite)
-								.Use(exposure, rg::Access::ComputeShaderReadWrite)
-								.Executes(
-										[this, constants](rg::PassContext &ctx)
-										{
-											ctx.rc.SetComputePipeline(exposurePipeline_);
-											ctx.rc.SetCompute32BitConstants(&constants, sizeof(constants) / sizeof(uint32_t));
-											ctx.rc.Dispatch(1, 1, 1);
-										}));
+						  .Use(histogram, rg::Access::ComputeShaderReadWrite)
+						  .Use(keySceneLuminance, rg::Access::ComputeShaderReadWrite)
+						  .Use(exposure, rg::Access::ComputeShaderReadWrite)
+						  .Executes(
+								  [this, constants](rg::PassContext &ctx)
+								  {
+									  ctx.rc.SetComputePipeline(exposurePipeline_);
+									  ctx.rc.SetCompute32BitConstants(&constants, sizeof(constants) / sizeof(uint32_t));
+									  ctx.rc.Dispatch(1, 1, 1);
+								  }));
 
 	const rg::ResourceId tracing =
 			frame.ImportBuffer(tracingExposure_[frame.rc.GetCurrentFrame() & 1], "AutoExposure_TracingExposure");
-	frame.AddPass(rg::Pass::Copy("AutoExposure/Copy for tracing")
-						  .Reads(exposure)
-						  .Writes(tracing)
-						  .Executes(
-								  [exposure, tracing](rg::PassContext &ctx)
-								  { ctx.rc.CopyBufferRegion(ctx.Get(tracing), 0, ctx.Get(exposure), 0, sizeof(float)); }));
+	frame.AddPass(
+			rg::Pass::Copy("AutoExposure/Copy for tracing")
+					.Reads(exposure)
+					.Writes(tracing)
+					.Executes([exposure, tracing](rg::PassContext &ctx)
+							  { ctx.rc.CopyBufferRegion(ctx.Get(tracing), 0, ctx.Get(exposure), 0, sizeof(float)); }));
 }

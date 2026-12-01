@@ -1,27 +1,21 @@
 #pragma once
 
-#include "RenderPass.h"
-
 #include "RenderContext.h"
 
 #include "Maths.h"
 #include "PathTracerInterop.h"
 
+class FrameGraph;
 class PathTracerPass;
 struct RenderSettings;
 
-// Debug view of the DLSS-RR guides: while RenderSettings::guideView picks one, draws it over the back buffer
-// after TonemapPass, nearest-upscaled from render resolution, or with RenderSettings::guideViewChange how much it
-// changed since last frame at the point the motion vectors lead to. Keeps the guide in a history at render
-// resolution for that. Does nothing while guideView is off. Draws into a graph transient of the back buffer's
-// format, since swapchain buffers cannot be bound as UAVs, and copies that onto the back buffer.
-class GuideViewPass final : public RenderPass
+class GuideViewPass
 {
 public:
 	GuideViewPass(RenderContext *renderContext, const PathTracerPass &pathTracer, const RenderSettings &settings);
-	~GuideViewPass() override;
+	~GuideViewPass();
 
-	void AddPasses(FrameGraph &frame) override;
+	void AddPasses(FrameGraph &frame);
 
 private:
 	RenderContext *renderContext_ = nullptr;

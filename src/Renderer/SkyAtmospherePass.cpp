@@ -55,8 +55,10 @@ SkyAtmospherePass::SkyAtmospherePass(RenderContext *renderContext,
 	skyImportanceTexelsPipeline_ = CreatePipeline("SkyImportance.slang", "SkyImportanceTexels");
 	skyImportanceReducePipeline_ = CreatePipeline("SkyImportance.slang", "SkyImportanceReduce");
 
-	transmittanceLUT_ =
-			CreateLUT(TRANSMITTANCE_LUT_WIDTH, TRANSMITTANCE_LUT_HEIGHT, "SkyAtmosphere_Transmittance", transmittanceSRV_);
+	transmittanceLUT_ = CreateLUT(TRANSMITTANCE_LUT_WIDTH,
+								  TRANSMITTANCE_LUT_HEIGHT,
+								  "SkyAtmosphere_Transmittance",
+								  transmittanceSRV_);
 	multiScatteringLUT_ = CreateLUT(MULTI_SCATTERING_LUT_SIZE,
 									MULTI_SCATTERING_LUT_SIZE,
 									"SkyAtmosphere_MultiScattering",
@@ -146,12 +148,8 @@ PipelineHandle SkyAtmospherePass::CreatePipeline(const char *shader, const char 
 	return pipeline;
 }
 
-ResourceHandle SkyAtmospherePass::CreateLUT(uint width,
-											uint height,
-											const char *debugName,
-											ResourceHandle &srv,
-											Format format,
-											uint depth) const
+ResourceHandle SkyAtmospherePass::CreateLUT(
+		uint width, uint height, const char *debugName, ResourceHandle &srv, Format format, uint depth) const
 {
 	TextureDesc desc = {};
 	desc.dimension = depth > 1 ? TextureDimension::Texture3D : TextureDimension::Texture2D;
@@ -396,75 +394,76 @@ void SkyAtmospherePass::AddPasses(FrameGraph &frame)
 	const bool rebuildLuts = !lutsValid_ || std::memcmp(&lutParameters_, &parameters_, sizeof(parameters_)) != 0;
 	{
 		frame.AddPass(rg::Pass::Compute("Sky/Transmittance LUT")
-									.Writes(transmittance)
-									.Executes(
-											[this, parameterBuffer, rebuildLuts](rg::PassContext &ctx)
-											{
-												if (!rebuildLuts)
-												{
-													return;
-												}
-												ctx.rc.SetComputePipeline(transmittancePipeline_);
-												ctx.rc.SetComputeConstantBufferByName("g_Atmosphere", parameterBuffer);
-												ctx.rc.SetComputeUAVByName("g_Output", transmittanceLUT_);
-												ctx.rc.Dispatch(GroupCount(TRANSMITTANCE_LUT_WIDTH),
-																GroupCount(TRANSMITTANCE_LUT_HEIGHT),
-																1);
-											}));
+							  .Writes(transmittance)
+							  .Executes(
+									  [this, parameterBuffer, rebuildLuts](rg::PassContext &ctx)
+									  {
+										  if (!rebuildLuts)
+										  {
+											  return;
+										  }
+										  ctx.rc.SetComputePipeline(transmittancePipeline_);
+										  ctx.rc.SetComputeConstantBufferByName("g_Atmosphere", parameterBuffer);
+										  ctx.rc.SetComputeUAVByName("g_Output", transmittanceLUT_);
+										  ctx.rc.Dispatch(GroupCount(TRANSMITTANCE_LUT_WIDTH),
+														  GroupCount(TRANSMITTANCE_LUT_HEIGHT),
+														  1);
+									  }));
 
 		// One group of MULTI_SCATTERING_SAMPLES threads per texel.
 		frame.AddPass(rg::Pass::Compute("Sky/Multiple scattering LUT")
-									.Reads(transmittance)
-									.Writes(multiScattering)
-									.Executes(
-											[this, parameterBuffer, rebuildLuts](rg::PassContext &ctx)
-											{
-												if (!rebuildLuts)
-												{
-													return;
-												}
-												ctx.rc.SetComputePipeline(multiScatteringPipeline_);
-												ctx.rc.SetComputeConstantBufferByName("g_Atmosphere", parameterBuffer);
-												ctx.rc.SetComputeSRVByName("g_TransmittanceLUT", transmittanceSRV_);
-												ctx.rc.SetComputeUAVByName("g_Output", multiScatteringLUT_);
-												ctx.rc.Dispatch(MULTI_SCATTERING_LUT_SIZE, MULTI_SCATTERING_LUT_SIZE, 1);
-											}));
+							  .Reads(transmittance)
+							  .Writes(multiScattering)
+							  .Executes(
+									  [this, parameterBuffer, rebuildLuts](rg::PassContext &ctx)
+									  {
+										  if (!rebuildLuts)
+										  {
+											  return;
+										  }
+										  ctx.rc.SetComputePipeline(multiScatteringPipeline_);
+										  ctx.rc.SetComputeConstantBufferByName("g_Atmosphere", parameterBuffer);
+										  ctx.rc.SetComputeSRVByName("g_TransmittanceLUT", transmittanceSRV_);
+										  ctx.rc.SetComputeUAVByName("g_Output", multiScatteringLUT_);
+										  ctx.rc.Dispatch(MULTI_SCATTERING_LUT_SIZE, MULTI_SCATTERING_LUT_SIZE, 1);
+									  }));
 
 		lutParameters_ = parameters_;
 		lutsValid_ = true;
 	}
 
-	frame.AddPass(rg::Pass::Compute("Sky/Sky-view LUT")
-								.Reads(transmittance)
-								.Reads(multiScattering)
-								.Writes(skyView)
-								.Executes(
-										[this, parameterBuffer, constants, skyView](rg::PassContext &ctx)
-										{
-											ctx.rc.SetComputePipeline(skyViewPipeline_);
-											ctx.rc.SetCompute32BitConstants(&constants, sizeof(constants) / sizeof(uint32_t));
-											ctx.rc.SetComputeConstantBufferByName("g_Atmosphere", parameterBuffer);
-											ctx.rc.SetComputeSRVByName("g_TransmittanceLUT", transmittanceSRV_);
-											ctx.rc.SetComputeSRVByName("g_MultiScatteringLUT", multiScatteringSRV_);
-											ctx.rc.SetComputeUAVByName("g_Output", ctx.Get(skyView));
-											ctx.rc.Dispatch(GroupCount(SKY_VIEW_LUT_WIDTH), GroupCount(SKY_VIEW_LUT_HEIGHT), 1);
-										}));
+	frame.AddPass(
+			rg::Pass::Compute("Sky/Sky-view LUT")
+					.Reads(transmittance)
+					.Reads(multiScattering)
+					.Writes(skyView)
+					.Executes(
+							[this, parameterBuffer, constants, skyView](rg::PassContext &ctx)
+							{
+								ctx.rc.SetComputePipeline(skyViewPipeline_);
+								ctx.rc.SetCompute32BitConstants(&constants, sizeof(constants) / sizeof(uint32_t));
+								ctx.rc.SetComputeConstantBufferByName("g_Atmosphere", parameterBuffer);
+								ctx.rc.SetComputeSRVByName("g_TransmittanceLUT", transmittanceSRV_);
+								ctx.rc.SetComputeSRVByName("g_MultiScatteringLUT", multiScatteringSRV_);
+								ctx.rc.SetComputeUAVByName("g_Output", ctx.Get(skyView));
+								ctx.rc.Dispatch(GroupCount(SKY_VIEW_LUT_WIDTH), GroupCount(SKY_VIEW_LUT_HEIGHT), 1);
+							}));
 
 	frame.AddPass(rg::Pass::Compute("Sky/Scene lighting")
-								.Reads(transmittance)
-								.Reads(multiScattering)
-								.Writes(sceneLighting)
-								.Executes(
-										[this, parameterBuffer, constants, sceneLighting](rg::PassContext &ctx)
-										{
-											ctx.rc.SetComputePipeline(sceneLightingPipeline_);
-											ctx.rc.SetCompute32BitConstants(&constants, sizeof(constants) / sizeof(uint32_t));
-											ctx.rc.SetComputeConstantBufferByName("g_Atmosphere", parameterBuffer);
-											ctx.rc.SetComputeSRVByName("g_TransmittanceLUT", transmittanceSRV_);
-											ctx.rc.SetComputeSRVByName("g_MultiScatteringLUT", multiScatteringSRV_);
-											ctx.rc.SetComputeUAVByName("g_SceneLighting", ctx.Get(sceneLighting));
-											ctx.rc.Dispatch(1, 1, 1);
-										}));
+						  .Reads(transmittance)
+						  .Reads(multiScattering)
+						  .Writes(sceneLighting)
+						  .Executes(
+								  [this, parameterBuffer, constants, sceneLighting](rg::PassContext &ctx)
+								  {
+									  ctx.rc.SetComputePipeline(sceneLightingPipeline_);
+									  ctx.rc.SetCompute32BitConstants(&constants, sizeof(constants) / sizeof(uint32_t));
+									  ctx.rc.SetComputeConstantBufferByName("g_Atmosphere", parameterBuffer);
+									  ctx.rc.SetComputeSRVByName("g_TransmittanceLUT", transmittanceSRV_);
+									  ctx.rc.SetComputeSRVByName("g_MultiScatteringLUT", multiScatteringSRV_);
+									  ctx.rc.SetComputeUAVByName("g_SceneLighting", ctx.Get(sceneLighting));
+									  ctx.rc.Dispatch(1, 1, 1);
+								  }));
 
 	cloudParameters_ = MakeCloudParameters();
 	rg::ResourceId panorama;
@@ -475,10 +474,26 @@ void SkyAtmospherePass::AddPasses(FrameGraph &frame)
 		{
 			const uint shapeGroups = CLOUD_SHAPE_NOISE_SIZE / kNoiseGroupSize;
 			const uint detailGroups = CLOUD_DETAIL_NOISE_SIZE / kNoiseGroupSize;
-			AddCloudNoisePass(frame, "Clouds/Shape noise", shapeNoisePipeline_, shapeNoise_, "Clouds_ShapeNoise", "g_ShapeOutput",
-							  shapeGroups, shapeGroups, shapeGroups, generateNoise);
-			AddCloudNoisePass(frame, "Clouds/Detail noise", detailNoisePipeline_, detailNoise_, "Clouds_DetailNoise", "g_NoiseOutput",
-							  detailGroups, detailGroups, detailGroups, generateNoise);
+			AddCloudNoisePass(frame,
+							  "Clouds/Shape noise",
+							  shapeNoisePipeline_,
+							  shapeNoise_,
+							  "Clouds_ShapeNoise",
+							  "g_ShapeOutput",
+							  shapeGroups,
+							  shapeGroups,
+							  shapeGroups,
+							  generateNoise);
+			AddCloudNoisePass(frame,
+							  "Clouds/Detail noise",
+							  detailNoisePipeline_,
+							  detailNoise_,
+							  "Clouds_DetailNoise",
+							  "g_NoiseOutput",
+							  detailGroups,
+							  detailGroups,
+							  detailGroups,
+							  generateNoise);
 			AddCloudNoisePass(frame,
 							  "Clouds/Weather map",
 							  weatherMapPipeline_,
@@ -532,7 +547,8 @@ void SkyAtmospherePass::AddPasses(FrameGraph &frame)
 			// moves them slowly enough for the blend to follow.
 			CloudParameters key = cloudParameters_;
 			key.windOffset = { 0.0f, 0.0f };
-			const bool restart = !panoramaValid_ || std::memcmp(&panoramaParameters_, &key, sizeof(CloudParameters)) != 0;
+			const bool restart =
+					!panoramaValid_ || std::memcmp(&panoramaParameters_, &key, sizeof(CloudParameters)) != 0;
 			panoramaParameters_ = key;
 			panoramaValid_ = true;
 
@@ -551,7 +567,8 @@ void SkyAtmospherePass::AddPasses(FrameGraph &frame)
 					[this, cloudBuffer, panoramaConstants, skyView](rg::PassContext &ctx)
 					{
 						ctx.rc.SetComputePipeline(cloudPanoramaPipeline_);
-						ctx.rc.SetCompute32BitConstants(&panoramaConstants, sizeof(panoramaConstants) / sizeof(uint32_t));
+						ctx.rc.SetCompute32BitConstants(&panoramaConstants,
+														sizeof(panoramaConstants) / sizeof(uint32_t));
 						ctx.rc.SetComputeConstantBufferByName("g_Clouds", cloudBuffer);
 						ctx.rc.SetComputeSRVByName("g_SkyViewLUT", ctx.Get(skyView));
 						ctx.rc.SetComputeUAVByName("g_PanoramaOutput", cloudPanorama_);
@@ -602,14 +619,14 @@ void SkyAtmospherePass::AddPasses(FrameGraph &frame)
 
 		// The reduction reflects only the pyramid, and SetCompute32BitConstants throws on a pipeline without constants.
 		frame.AddPass(rg::Pass::Compute("Sky/Importance reduce")
-									.Use(pyramid, rg::Access::ComputeShaderReadWrite)
-									.Executes(
-											[this, pyramid](rg::PassContext &ctx)
-											{
-												ctx.rc.SetComputePipeline(skyImportanceReducePipeline_);
-												ctx.rc.SetComputeUAVByName("g_ImportanceOutput", ctx.Get(pyramid));
-												ctx.rc.Dispatch(1, 1, 1);
-											}));
+							  .Use(pyramid, rg::Access::ComputeShaderReadWrite)
+							  .Executes(
+									  [this, pyramid](rg::PassContext &ctx)
+									  {
+										  ctx.rc.SetComputePipeline(skyImportanceReducePipeline_);
+										  ctx.rc.SetComputeUAVByName("g_ImportanceOutput", ctx.Get(pyramid));
+										  ctx.rc.Dispatch(1, 1, 1);
+									  }));
 		skyImportance_ = pyramid;
 	}
 }

@@ -2,10 +2,12 @@
 
 #include "GLTFScene.h"
 #include "LightTreeBuilder.h"
+#include "CpuProfiler.h"
 #include "PartitionedTLASInterop.h"
 #include "PathTracerInterop.h"
 #include "Renderer/FrameGraph.h"
 #include "SceneCache.h"
+#include "SceneTransformsInterop.h"
 #include "Streaming/TextureStreamer.h"
 
 #include "fmtlog.h"
@@ -555,6 +557,12 @@ RenderGPUScene::RenderGPUScene(RenderContext *renderContext) :
 	{
 		throw std::runtime_error("Failed to create the partitioned TLAS writes pipeline (see the shader log above).");
 	}
+	previousTransformsPipeline_ =
+			renderContext->CreateComputePipeline(PATHTRACER_SHADER_DIR "SceneTransforms.slang", "CopyPreviousTransforms");
+	if (previousTransformsPipeline_ == InvalidPipelineHandle)
+	{
+		throw std::runtime_error("Failed to create the previous transforms pipeline (see the shader log above).");
+	}
 }
 
 RenderGPUScene::~RenderGPUScene()
@@ -752,7 +760,7 @@ void RenderGPUScene::UpdateLights(const LightTreeOptions &tree, const LightSwarm
 		CreateLightBuffers(punctualLights);
 		lightTreeBuilder_->Reset(fluxScales, allLightEmitters_, MakeLightBlases());
 		lightTreeBuilt_ = true;
-		refitEmissionScales_.clear();
+		refitEmissionGeneration_ = 0;
 		CentroidBounds(lights.first(staticLightCount_), staticLightBoundsMin_, staticLightBoundsMax_);
 		// The dynamic lights where the scene loaded them, until they first move.
 		CentroidBounds(lights.subspan(staticLightCount_), dynamicLightBoundsMin_, dynamicLightBoundsMax_);
@@ -783,6 +791,7 @@ void RenderGPUScene::UpdateLights(const LightTreeOptions &tree, const LightSwarm
 	}
 	if (dynamicLightsMoved_)
 	{
+		CPU_SCOPE("Light bounds");
 		UpdateDynamicLightBounds();
 		++dynamicLightPose_;
 		dynamicLightsMoved_ = false;
@@ -799,16 +808,25 @@ void RenderGPUScene::UpdateLights(const LightTreeOptions &tree, const LightSwarm
 	transformsWritten_ = false;
 	if (!dynamicObjectLights_.empty() && lightsPose_ != dynamicLightPose_)
 	{
-		std::vector<DynamicLightTransform> transforms(dynamicLitInstances_.size());
-		for (size_t i = 0; i < dynamicLitInstances_.size(); ++i)
-		{
-			const uint32_t d = dynamicLitInstances_[i];
-			const float *m = instances[dynamicInstances_[d]].worldMatrix;
-			std::copy(m, m + 12, transforms[i].m);
-			// The object-space corners are in the order CollectEmitters gave them at rest, which already
-			// accounts for a rest transform that mirrors.
-			transforms[i].swapCorners = (Determinant3x3(m) < 0.0f) != (dynamicRestMirrored_[d] != 0) ? 1u : 0u;
-		}
+		CPU_SCOPE("Light transforms");
+		// In parallel tasks into staging kept from frame to frame, then one upload: there may be millions.
+		std::vector<DynamicLightTransform> &transforms = lightTransformStaging_;
+		transforms.resize(dynamicLitInstances_.size());
+		ParallelRanges(transforms.size(),
+					   kInstancesPerTask,
+					   [&](size_t begin, size_t end)
+					   {
+						   for (size_t i = begin; i < end; ++i)
+						   {
+							   const uint32_t d = dynamicLitInstances_[i];
+							   const float *m = instances[dynamicInstances_[d]].worldMatrix;
+							   std::copy(m, m + 12, transforms[i].m);
+							   // The object-space corners are in the order CollectEmitters gave them at rest, which
+							   // already accounts for a rest transform that mirrors.
+							   transforms[i].swapCorners =
+									   (Determinant3x3(m) < 0.0f) != (dynamicRestMirrored_[d] != 0) ? 1u : 0u;
+						   }
+					   });
 		ReserveLightBuffer<DynamicLightTransform>(renderContext_,
 												  frame.transforms,
 												  frame.transformCapacity,
@@ -835,15 +853,22 @@ void RenderGPUScene::UpdateLights(const LightTreeOptions &tree, const LightSwarm
 								 punctualLights.size(),
 								 "Scene_PunctualLights");
 	WriteLightRange<GpuLight>(renderContext_, frame.punctualLights, 0, punctualLights);
-	// With the swarms' slot, at 1, after the scene's.
-	std::vector<float> emissionScales = emissionScales_;
-	emissionScales.push_back(1.0f);
-	ReserveLightBuffer<float>(renderContext_,
-							  frame.emissionScales,
-							  frame.emissionScaleCapacity,
-							  emissionScales.size(),
-							  "Scene_EmissionScales");
-	WriteLightRange<float>(renderContext_, frame.emissionScales, 0, emissionScales);
+	// With the swarms' slot, at 1, after the scene's. Only when they changed since this frame's buffer was written.
+	const bool newScaleBuffer = ReserveLightBuffer<float>(renderContext_,
+														  frame.emissionScales,
+														  frame.emissionScaleCapacity,
+														  emissionScales_.size() + 1,
+														  "Scene_EmissionScales");
+	if (newScaleBuffer || frame.emissionScalesGeneration != emissionScalesGeneration_)
+	{
+		const float swarmScale = 1.0f;
+		WriteLightRange<float>(renderContext_, frame.emissionScales, 0, emissionScales_);
+		WriteLightRange<float>(renderContext_,
+							   frame.emissionScales,
+							   emissionScales_.size(),
+							   std::span<const float>(&swarmScale, 1));
+		frame.emissionScalesGeneration = emissionScalesGeneration_;
+	}
 }
 
 void RenderGPUScene::AddLightPasses(FrameGraph &frame)
@@ -946,8 +971,8 @@ void RenderGPUScene::AddLightPasses(FrameGraph &frame)
 	inputs.lights = lights_;
 	inputs.emissionScales = lightFrame.emissionScales;
 	// A change in the scene's emission scales reaches the static BLASes too.
-	inputs.refitStatic = refitEmissionScales_ != emissionScales_;
-	refitEmissionScales_ = emissionScales_;
+	inputs.refitStatic = refitEmissionGeneration_ != emissionScalesGeneration_;
+	refitEmissionGeneration_ = emissionScalesGeneration_;
 	// Over the parts that have lights, as an empty part's bounds are inverted.
 	struct Part
 	{
@@ -995,6 +1020,8 @@ void RenderGPUScene::UseForTracing(rg::Pass &pass, FrameGraph &frame, bool opaci
 		frame.UseBuffer(pass, GetPreviousShadowTLASSRV(opacityMicromaps), "Scene_PreviousShadowTLAS", structure);
 	}
 	const rg::Access read = rg::Access::RaytracingShaderRead;
+	// For the object motion vectors; Scene/Previous transforms writes it.
+	frame.UseBuffer(pass, previousTransforms_, "Scene_PreviousTransforms", read);
 	// Written by the skinning copy, so in the graph; static scenes leave it out like the other scene buffers.
 	if (!skinnedBlases_.empty())
 	{
@@ -1043,6 +1070,7 @@ void RenderGPUScene::ApplyAnimationPose(const Animation::Pose &pose)
 		return;
 	}
 
+	CPU_SCOPE("Apply pose");
 	ParallelRanges(pose.instances.size(),
 				   kInstancesPerTask,
 				   [&](size_t begin, size_t end)
@@ -1052,9 +1080,8 @@ void RenderGPUScene::ApplyAnimationPose(const Animation::Pose &pose)
 						   const Animation::InstancePlacement &placement = pose.instances[k];
 						   if (placement.instance < instances.size())
 						   {
-							   std::copy(placement.world.begin(),
-										 placement.world.end(),
-										 instances[placement.instance].worldMatrix);
+							   const Animation::Matrix3x4 &world = pose.nodeWorlds[placement.node];
+							   std::copy(world.begin(), world.end(), instances[placement.instance].worldMatrix);
 						   }
 					   }
 				   });
@@ -1279,30 +1306,53 @@ void RenderGPUScene::SetEmissionScale(uint32_t emissiveInstance, float scale)
 		return;
 	}
 	emissionScales_[emissiveInstance] = scale;
+	++emissionScalesGeneration_;
 }
 
 void RenderGPUScene::UpdateDynamicLightBounds()
 {
-	// Looser than the moved centroids' own bounds, which only costs the Morton codes some precision.
-	dynamicLightBoundsMin_ = float3(FLT_MAX, FLT_MAX, FLT_MAX);
-	dynamicLightBoundsMax_ = float3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
-	// Only the dynamic instances with lights have bounds.
-	for (const uint32_t i: dynamicLitInstances_)
+	// Looser than the moved centroids' own bounds, which only costs the Morton codes some precision: each instance's
+	// object-space box moved as a box, its centre transformed and its half size through the matrix's magnitudes (Arvo),
+	// which is the moved corners' bounds. In parallel tasks with bounds of their own: there may be millions.
+	const size_t count = dynamicLitInstances_.size();
+	using Bounds = std::array<float3, 2>;
+	const Bounds empty = { float3(FLT_MAX, FLT_MAX, FLT_MAX), float3(-FLT_MAX, -FLT_MAX, -FLT_MAX) };
+	std::vector<Bounds> taskBounds(std::max<size_t>((count + kInstancesPerTask - 1) / kInstancesPerTask, 1), empty);
+	ParallelRanges(count,
+				   kInstancesPerTask,
+				   [&](size_t begin, size_t end)
+				   {
+					   Bounds bounds = empty;
+					   for (size_t k = begin; k < end; ++k)
+					   {
+						   // Only the dynamic instances with lights have bounds.
+						   const uint32_t i = dynamicLitInstances_[k];
+						   const float3 lo = dynamicObjectLightBounds_[i][0];
+						   const float3 hi = dynamicObjectLightBounds_[i][1];
+						   if (lo.x > hi.x)
+						   {
+							   continue;
+						   }
+						   const float *m = instances[dynamicInstances_[i]].worldMatrix;
+						   const float3 c = (lo + hi) * 0.5f;
+						   const float3 e = (hi - lo) * 0.5f;
+						   const float3 centre = TransformPoint(m, c.x, c.y, c.z);
+						   const float3 extent = {
+							   fabsf(m[0]) * e.x + fabsf(m[4]) * e.y + fabsf(m[8]) * e.z,
+							   fabsf(m[1]) * e.x + fabsf(m[5]) * e.y + fabsf(m[9]) * e.z,
+							   fabsf(m[2]) * e.x + fabsf(m[6]) * e.y + fabsf(m[10]) * e.z,
+						   };
+						   bounds[0] = MinFloat3(bounds[0], centre - extent);
+						   bounds[1] = MaxFloat3(bounds[1], centre + extent);
+					   }
+					   taskBounds[begin / kInstancesPerTask] = bounds;
+				   });
+	dynamicLightBoundsMin_ = empty[0];
+	dynamicLightBoundsMax_ = empty[1];
+	for (const Bounds &bounds: taskBounds)
 	{
-		const float3 lo = dynamicObjectLightBounds_[i][0];
-		const float3 hi = dynamicObjectLightBounds_[i][1];
-		if (lo.x > hi.x)
-		{
-			continue;
-		}
-		const float *m = instances[dynamicInstances_[i]].worldMatrix;
-		for (uint32_t corner = 0; corner < 8; ++corner)
-		{
-			const float3 p =
-					TransformPoint(m, corner & 1 ? hi.x : lo.x, corner & 2 ? hi.y : lo.y, corner & 4 ? hi.z : lo.z);
-			dynamicLightBoundsMin_ = MinFloat3(dynamicLightBoundsMin_, p);
-			dynamicLightBoundsMax_ = MaxFloat3(dynamicLightBoundsMax_, p);
-		}
+		dynamicLightBoundsMin_ = MinFloat3(dynamicLightBoundsMin_, bounds[0]);
+		dynamicLightBoundsMax_ = MaxFloat3(dynamicLightBoundsMax_, bounds[1]);
 	}
 }
 
@@ -1425,6 +1475,7 @@ void RenderGPUScene::PartitionDynamicLights(std::vector<uint32_t> &emitters)
 	}
 	// Every emissive instance at its loaded emission, and each light's instance in the final order.
 	emissionScales_.assign(emissiveInstances_.size(), 1.0f);
+	++emissionScalesGeneration_;
 	auto findLightEmitters = [&]
 	{
 		lightEmitters_.assign(lightCount, 0);
@@ -1571,6 +1622,7 @@ void RenderGPUScene::AppendPunctualLightEmitters()
 		lightEmitters_.push_back(firstSlot + i);
 	}
 	emissionScales_.resize(firstSlot + punctualLights_.size(), 1.0f);
+	++emissionScalesGeneration_;
 	lightTreeBuilt_ = false;
 }
 
@@ -2669,7 +2721,6 @@ void RenderGPUScene::PrepareAnimation()
 	dynamicInstances_.clear();
 	dynamicOfInstance_.assign(instances.size(), UINT32_MAX);
 	dynamicRestMirrored_.clear();
-	dynamicLastFrameTransforms_.clear();
 	for (const Animation::Node &node: animatedNodes_)
 	{
 		if (node.instance == Animation::kNone)
@@ -2680,9 +2731,7 @@ void RenderGPUScene::PrepareAnimation()
 		dynamicInstances_.push_back(node.instance);
 		const float *m = instances[node.instance].worldMatrix;
 		dynamicRestMirrored_.push_back(Determinant3x3(m) < 0.0f);
-		Scene::RowMajorToBLASTransform(m, dynamicLastFrameTransforms_.emplace_back().data());
 	}
-	lastFrameTransformsPose_ = UINT64_MAX;
 
 	// The skinned vertices as staged: their bind pose for the animation system, and their rows to move and upload.
 	primitiveSkinned_.assign(primitiveDescs.size(), 0);
@@ -3767,15 +3816,6 @@ void RenderGPUScene::DestroyPartitionedTLASState()
 			*buffer = InvalidResourceHandle;
 		}
 	}
-	for (ResourceHandle buffer: ptlasTransformUploads_)
-	{
-		if (buffer != InvalidResourceHandle)
-		{
-			renderContext_->DestroyResource(buffer);
-		}
-	}
-	ptlasTransformUploads_.clear();
-	std::vector<float>().swap(ptlasTransformStaging_);
 	partitionedTlas_ = false;
 	ptlasMoverCount_ = 0;
 	ptlasMoversMove_ = false;
@@ -3809,12 +3849,17 @@ void RenderGPUScene::DestroyInstanceStructures()
 		}
 		list->clear();
 	}
-	for (ResourceHandle buffer: previousTransforms_)
+	for (ResourceHandle buffer: poseUploads_)
 	{
-		renderContext_->DestroyResource(buffer);
+		if (buffer != InvalidResourceHandle)
+		{
+			renderContext_->DestroyResource(buffer);
+		}
 	}
-	previousTransforms_.clear();
-	for (ResourceHandle *buffer: { &tlasPrimitiveBuffer_, &tlasEmitterBuffer_ })
+	poseUploads_.clear();
+	std::vector<float>().swap(poseStaging_);
+	for (ResourceHandle *buffer:
+		 { &tlasPrimitiveBuffer_, &tlasEmitterBuffer_, &previousTransforms_, &previousTransformMap_, &dynamicTransforms_ })
 	{
 		if (*buffer != InvalidResourceHandle)
 		{
@@ -4264,34 +4309,59 @@ void RenderGPUScene::BuildInstanceStructures()
 	ommTlasInstances_ = anyMicromaps ? std::move(ommTlasInstances) : std::vector<TLASInstance>();
 	omm2StateTlasInstances_ = anyMaskMicromaps ? std::move(omm2StateTlasInstances) : std::vector<TLASInstance>();
 	dynamicTlasInstances_.clear();
-	previousTransformSources_.clear();
+	// Per dynamic TLAS instance, its TLAS instance and its dynamic instance.
+	std::vector<uint32_t> previousTransformMap;
 	for (uint32_t i = 0; i < static_cast<uint32_t>(tlasRefs_.size()); ++i)
 	{
 		if (dynamicOfInstance_[tlasRefs_[i].instance] != UINT32_MAX)
 		{
 			dynamicTlasInstances_.push_back(i);
-			previousTransformSources_.push_back(dynamicOfInstance_[tlasRefs_[i].instance]);
+			previousTransformMap.push_back(i);
+			previousTransformMap.push_back(dynamicOfInstance_[tlasRefs_[i].instance]);
 		}
 	}
 
-	// Every TLAS instance starts where it is, in each frame in flight's buffer.
+	// Every TLAS instance starts where it is, and the GPU's copy of the pose holds where the dynamic instances are.
 	std::vector<float> transforms;
-	transforms.reserve(tlasInstances_.size() * 12);
+	transforms.reserve(std::max<size_t>(tlasInstances_.size(), 1) * 12);
 	for (const TLASInstance &instance: tlasInstances_)
 	{
 		const float *transform = &instance.transform[0][0];
 		transforms.insert(transforms.end(), transform, transform + 12);
 	}
+	transforms.resize(std::max<size_t>(transforms.size(), 12), 0.0f);
+	const UploadBatchHandle transformBatch = renderContext_->BeginUpload();
 	BufferDesc transformDesc = {};
 	transformDesc.sizeInBytes = transforms.size() * sizeof(float);
 	transformDesc.structureByteStride = 4 * sizeof(float);
 	transformDesc.debugName = "Scene_PreviousTransforms";
-	previousTransforms_.resize(renderContext_->GetFramesInFlight());
-	previousTransformsPose_.assign(previousTransforms_.size(), UINT64_MAX); // written below, with this pose
-	for (ResourceHandle &buffer: previousTransforms_)
+	// CopyPreviousTransforms writes it: without the usage flag its UAV is invalid, which removes the device.
+	transformDesc.usageFlags = ResourceUsageFlags::UnorderedAccess;
+	previousTransforms_ = renderContext_->CreateBuffer(
+			transformDesc, ResourceViewType::UnorderedAccess, transforms.data(), transformBatch);
+	if (!dynamicTlasInstances_.empty())
 	{
-		buffer = renderContext_->CreateUploadBuffer(transformDesc, ResourceViewType::ShaderResource, transforms.data());
+		std::vector<float> pose(dynamicInstances_.size() * 12);
+		for (size_t d = 0; d < dynamicInstances_.size(); ++d)
+		{
+			Scene::RowMajorToBLASTransform(instances[dynamicInstances_[d]].worldMatrix, &pose[d * 12]);
+		}
+		BufferDesc poseDesc = {};
+		poseDesc.sizeInBytes = pose.size() * sizeof(float);
+		poseDesc.structureByteStride = 4 * sizeof(float);
+		poseDesc.debugName = "Scene_DynamicTransforms";
+		dynamicTransforms_ =
+				renderContext_->CreateBuffer(poseDesc, ResourceViewType::ShaderResource, pose.data(), transformBatch);
+		BufferDesc mapDesc = {};
+		mapDesc.sizeInBytes = previousTransformMap.size() * sizeof(uint32_t);
+		mapDesc.structureByteStride = 2 * sizeof(uint32_t);
+		mapDesc.debugName = "Scene_PreviousTransformMap";
+		previousTransformMap_ = renderContext_->CreateBuffer(
+				mapDesc, ResourceViewType::ShaderResource, previousTransformMap.data(), transformBatch);
 	}
+	renderContext_->EndUpload(transformBatch);
+	gpuTransformsPose_ = dynamicPoseGeneration_;
+	previousTransformsPose_ = dynamicPoseGeneration_;
 	renderContext_->UAVBarrierForAccelerationStructures();
 	for (FrameTLASes &frame: frameTlases_)
 	{
@@ -4522,53 +4592,21 @@ void RenderGPUScene::AddPartitionedTLASPasses(FrameGraph &frame, bool rebuild, b
 	const FrameTLASes target = frameTlases_[tlasFrame_];
 	const uint32_t moverCount = ptlasMoverCount_;
 
-	// The dynamic movers' transforms of this pose, from this frame's upload, into their writes. The pass is there
-	// every frame, writing only for a new pose.
+	// The dynamic movers' transforms of this pose, from the GPU's copy of it (AddPoseUploadPasses), into their writes.
+	// The pass is there every frame, writing only when this set is built again.
 	if (ptlasMoversMove_)
 	{
-		ptlasTransformUploads_.resize(renderContext_->GetFramesInFlight(), InvalidResourceHandle);
-		ResourceHandle &upload = ptlasTransformUploads_[renderContext_->GetCurrentFrameIndex()];
-		const size_t dynamicCount = dynamicInstances_.size();
-		if (upload == InvalidResourceHandle)
-		{
-			BufferDesc desc = {};
-			desc.sizeInBytes = std::max<size_t>(dynamicCount, 1) * 12 * sizeof(float);
-			desc.structureByteStride = 4 * sizeof(float);
-			desc.debugName = "Scene_PTLASTransforms";
-			upload = renderContext_->CreateUploadBuffer(desc, ResourceViewType::ShaderResource);
-		}
 		const bool writeTransforms = rebuild;
-		if (writeTransforms)
-		{
-			ptlasTransformStaging_.resize(dynamicCount * 12);
-			// In parallel tasks: there may be millions of them.
-			constexpr size_t kPerTask = 16384;
-			std::vector<size_t> tasks((dynamicCount + kPerTask - 1) / kPerTask);
-			std::iota(tasks.begin(), tasks.end(), size_t{ 0 });
-			std::for_each(std::execution::par,
-						  tasks.begin(),
-						  tasks.end(),
-						  [&](size_t task)
-						  {
-							  const size_t end = std::min(dynamicCount, (task + 1) * kPerTask);
-							  for (size_t d = task * kPerTask; d < end; ++d)
-							  {
-								  Scene::RowMajorToBLASTransform(instances[dynamicInstances_[d]].worldMatrix,
-																 &ptlasTransformStaging_[d * 12]);
-							  }
-						  });
-			renderContext_->UpdateUploadBuffer(upload, ptlasTransformStaging_.data(), 0, dynamicCount * 12 * sizeof(float));
-		}
-
 		PtlasWriteConstants constants = {};
 		constants.moverCount = moverCount;
 		constants.regionCount = ptlasRegionCount_;
 		constants.regionWords = moverCount * PTLAS_WRITE_WORDS;
 		constants.moversHandle = frame.DescriptorIndex(ptlasMovers_);
-		constants.transformsHandle = frame.DescriptorIndex(upload);
+		constants.transformsHandle = frame.DescriptorIndex(dynamicTransforms_);
 		constants.writesHandle = frame.DescriptorIndex(ptlasWrites_);
 		const PipelineHandle pipeline = ptlasWritesPipeline_;
 		rg::Pass writes = rg::Pass::Compute("Scene/PTLAS writes");
+		frame.UseBuffer(writes, dynamicTransforms_, "Scene_DynamicTransforms", rg::Access::ComputeShaderRead);
 		// Read-modify-write: only the transforms change, the rest of each write stays as it was made at load.
 		frame.UseBuffer(writes, ptlasWrites_, "Scene_PTLASWrites", rg::Access::ComputeShaderReadWrite);
 		frame.AddPass(std::move(writes.Executes(
@@ -4638,6 +4676,80 @@ void RenderGPUScene::AddPartitionedTLASPasses(FrameGraph &frame, bool rebuild, b
 			})));
 }
 
+void RenderGPUScene::AddPoseUploadPasses(FrameGraph &frame)
+{
+	// Last frame's pose, which the GPU's copy holds until this frame's replaces it, to the dynamic TLAS instances' rows
+	// of the previous transforms; only while they do not hold it already, as when the animation is paused. Both passes
+	// are there every frame, so that pausing does not change the graph.
+	const bool copyPrevious = previousTransformsPose_ != gpuTransformsPose_;
+	previousTransformsPose_ = gpuTransformsPose_;
+	PreviousTransformConstants previous = {};
+	previous.count = static_cast<uint32_t>(dynamicTlasInstances_.size());
+	previous.mapHandle = frame.DescriptorIndex(previousTransformMap_);
+	previous.transformsHandle = frame.DescriptorIndex(dynamicTransforms_);
+	previous.previousHandle = frame.DescriptorIndex(previousTransforms_);
+	const PipelineHandle previousPipeline = previousTransformsPipeline_;
+	rg::Pass previousPass = rg::Pass::Compute("Scene/Previous transforms");
+	frame.UseBuffer(previousPass, dynamicTransforms_, "Scene_DynamicTransforms", rg::Access::ComputeShaderRead);
+	frame.UseBuffer(previousPass, previousTransforms_, "Scene_PreviousTransforms", rg::Access::ComputeShaderReadWrite);
+	frame.AddPass(std::move(previousPass.Executes(
+			[previousPipeline, previous, copyPrevious](rg::PassContext &ctx)
+			{
+				if (!copyPrevious)
+				{
+					return;
+				}
+				ctx.rc.SetComputePipeline(previousPipeline);
+				ctx.rc.SetCompute32BitConstants(&previous, sizeof(previous) / sizeof(uint32_t));
+				ctx.rc.Dispatch((previous.count + PREVIOUS_TRANSFORMS_GROUP_SIZE - 1) / PREVIOUS_TRANSFORMS_GROUP_SIZE, 1, 1);
+			})));
+
+	// A new pose into this frame's upload, which BeginFrame has waited for the last reader of, then into the GPU's
+	// copy. Made in parallel tasks, as there may be millions of dynamic instances.
+	const size_t count = dynamicInstances_.size();
+	const uint64_t bytes = count * 12 * sizeof(float);
+	poseUploads_.resize(renderContext_->GetFramesInFlight(), InvalidResourceHandle);
+	ResourceHandle &upload = poseUploads_[renderContext_->GetCurrentFrameIndex()];
+	if (upload == InvalidResourceHandle)
+	{
+		BufferDesc desc = {};
+		desc.sizeInBytes = bytes;
+		desc.structureByteStride = 4 * sizeof(float);
+		desc.debugName = "Scene_PoseUpload";
+		upload = renderContext_->CreateUploadBuffer(desc, ResourceViewType::ShaderResource);
+	}
+	const bool newPose = gpuTransformsPose_ != dynamicPoseGeneration_;
+	if (newPose)
+	{
+		CPU_SCOPE("Pose upload");
+		gpuTransformsPose_ = dynamicPoseGeneration_;
+		poseStaging_.resize(count * 12);
+		ParallelRanges(count,
+					   kInstancesPerTask,
+					   [&](size_t begin, size_t end)
+					   {
+						   for (size_t d = begin; d < end; ++d)
+						   {
+							   Scene::RowMajorToBLASTransform(instances[dynamicInstances_[d]].worldMatrix,
+															  &poseStaging_[d * 12]);
+						   }
+					   });
+		renderContext_->UpdateUploadBuffer(upload, poseStaging_.data(), 0, bytes);
+	}
+	rg::Pass copy = rg::Pass::Copy("Scene/Pose upload");
+	frame.UseBuffer(copy, dynamicTransforms_, "Scene_DynamicTransforms", rg::Access::CopyDest);
+	const ResourceHandle source = upload;
+	const ResourceHandle target = dynamicTransforms_;
+	frame.AddPass(std::move(copy.Executes(
+			[source, target, bytes, newPose](rg::PassContext &ctx)
+			{
+				if (newPose)
+				{
+					ctx.rc.CopyBufferRegion(target, 0, source, 0, bytes);
+				}
+			})));
+}
+
 void RenderGPUScene::AddAccelerationStructurePasses(FrameGraph &frame)
 {
 	if (frameTlases_.empty())
@@ -4645,56 +4757,8 @@ void RenderGPUScene::AddAccelerationStructurePasses(FrameGraph &frame)
 		return;
 	}
 
-	// The dynamic instances' transforms that last frame traced go to this frame's buffer, whose other rows
-	// never change, whether they have moved since or not.
+	// The skinned vertices' last frame positions go to this frame's buffer.
 	previousTransformFrame_ = renderContext_->GetCurrentFrameIndex();
-	const ResourceHandle previousTransforms = previousTransforms_[previousTransformFrame_];
-	// Not again when this frame's buffer already holds that pose, as when the animation is paused.
-	uint64_t &slotPose = previousTransformsPose_[previousTransformFrame_];
-	if (lastFrameTransformsPose_ == UINT64_MAX || slotPose != lastFrameTransformsPose_)
-	{
-		slotPose = lastFrameTransformsPose_;
-		// Gathered in parallel, then one upload per run of consecutive TLAS instances: there may be millions of
-		// them, mostly in long runs.
-		const size_t count = dynamicTlasInstances_.size();
-		previousTransformRun_.resize(count * 12);
-		ParallelRanges(count,
-					   kInstancesPerTask,
-					   [&](size_t begin, size_t end)
-					   {
-						   for (size_t k = begin; k < end; ++k)
-						   {
-							   const std::array<float, 12> &t = dynamicLastFrameTransforms_[previousTransformSources_[k]];
-							   std::copy(t.begin(), t.end(), previousTransformRun_.data() + k * 12);
-						   }
-					   });
-		size_t runStart = 0;
-		for (size_t k = 0; k < count; ++k)
-		{
-			if (k + 1 == count || dynamicTlasInstances_[k + 1] != dynamicTlasInstances_[k] + 1)
-			{
-				renderContext_->UpdateUploadBuffer(previousTransforms,
-												   previousTransformRun_.data() + runStart * 12,
-												   uint64_t(dynamicTlasInstances_[runStart]) * 12 * sizeof(float),
-												   (k + 1 - runStart) * 12 * sizeof(float));
-				runStart = k + 1;
-			}
-		}
-	}
-	if (lastFrameTransformsPose_ != dynamicPoseGeneration_)
-	{
-		lastFrameTransformsPose_ = dynamicPoseGeneration_;
-		ParallelRanges(dynamicInstances_.size(),
-					   kInstancesPerTask,
-					   [&](size_t begin, size_t end)
-					   {
-						   for (size_t d = begin; d < end; ++d)
-						   {
-							   Scene::RowMajorToBLASTransform(instances[dynamicInstances_[d]].worldMatrix,
-															  dynamicLastFrameTransforms_[d].data());
-						   }
-					   });
-	}
 
 	// This frame traces its own set, which only needs building again if the instances moved since it was
 	// last built, possibly in a frame that traced another set.
@@ -4707,6 +4771,7 @@ void RenderGPUScene::AddAccelerationStructurePasses(FrameGraph &frame)
 	{
 		return;
 	}
+	AddPoseUploadPasses(frame);
 	// A new pose of the skinned vertices goes to the vertex buffer, from this frame's upload buffer, which BeginFrame
 	// has waited for the last reader of. Like the TLAS update, the copy pass is there every frame, copying only for a
 	// new pose.

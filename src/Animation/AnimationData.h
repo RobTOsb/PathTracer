@@ -129,11 +129,11 @@ namespace Animation
 		std::span<const MorphDelta> morphDeltas;
 	};
 
-	// Where a pose puts a scene instance.
+	// Which node's world matrix places a scene instance.
 	struct InstancePlacement
 	{
 		uint32_t instance;
-		Matrix3x4 world;
+		uint32_t node; // into Pose::nodeWorlds
 	};
 
 	// The animation system's output at one time.
@@ -141,7 +141,8 @@ namespace Animation
 	{
 		float seconds = 0.0f; // into the animations, wrapped to their duration
 		std::vector<Matrix3x4> nodeWorlds; // per node of the table
-		// Every scene instance a node places, or a skin (at its anchor), in node then skinned primitive order.
+		// Every scene instance a node places, or a skin (at its anchor node), in node then skinned primitive order. The
+		// same at every pose, so the matrices are only in nodeWorlds.
 		std::vector<InstancePlacement> instances;
 		// Per skinned vertex, in its skin's anchor space (its mesh's space when only morphed).
 		std::vector<SkinVertex> skinnedVertices;

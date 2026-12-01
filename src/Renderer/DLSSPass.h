@@ -1,15 +1,15 @@
 #pragma once
 
-#include "RenderPass.h"
-
 #include "RenderContext.h"
+#include "RenderGraph.h"
 #include "Streamline.h"
 
 class Camera;
+class FrameGraph;
 class PathTracerPass;
 struct RenderSettings;
 
-class DLSSPass final : public RenderPass
+class DLSSPass
 {
 public:
 	DLSSPass(RenderContext *renderContext,
@@ -17,15 +17,11 @@ public:
 			 const PathTracerPass &pathTracer,
 			 const Camera &camera,
 			 const RenderSettings &settings);
-	~DLSSPass() override;
+	~DLSSPass();
 
-	void AddPasses(FrameGraph &frame) override;
-
-	// This frame's output, a graph transient, once AddPasses has run.
-	rg::ResourceId GetOutput() const
-	{
-		return output_;
-	}
+	// Denoises and upscales radiance, the path tracer's output, with its guides, and returns the result: a graph
+	// transient the window's size.
+	rg::ResourceId AddPasses(FrameGraph &frame, rg::ResourceId radiance);
 
 private:
 	RenderContext *renderContext_ = nullptr;
@@ -37,7 +33,6 @@ private:
 	// main rebuilds the pass when the mode, preset or sizes change.
 	DLSSMode mode_ = DLSSMode::Off;
 	DLSSRayReconstructionPreset preset_ = DLSSRayReconstructionPreset::Default;
-	rg::ResourceId output_;
 	TextureDesc outputDesc_;
 	bool reset_ = true; // no history yet
 	bool reportedFailure_ = false;

@@ -1,7 +1,5 @@
 #pragma once
 
-#include "RenderPass.h"
-
 #include <vector>
 
 #include "PathTracerInterop.h"
@@ -10,23 +8,23 @@
 #include "RenderGraph.h"
 #include "RenderSettings.h"
 
-class BloomPass;
 class Camera;
+class FrameGraph;
 class RenderGPUScene;
 
-class LensFlarePass final : public RenderPass
+class LensFlarePass
 {
 public:
 	// exposure: AutoExposurePass's exposure buffer.
 	LensFlarePass(RenderContext *renderContext,
 				  const RenderGPUScene &scene,
-				  const BloomPass &bloom,
 				  ResourceHandle exposure,
 				  const Camera &camera,
 				  const RenderSettings &settings);
-	~LensFlarePass() override;
+	~LensFlarePass();
 
-	void AddPasses(FrameGraph &frame) override;
+	// Adds the flare onto output, the HDR image (bloom's output), in place.
+	void AddPasses(FrameGraph &frame, rg::ResourceId output);
 
 	// What PathTracerPass::SetFlareVisibility needs.
 	PathTracerPass::FlareVisibility GetVisibility() const;
@@ -45,7 +43,6 @@ private:
 
 	RenderContext *renderContext_ = nullptr;
 	const RenderGPUScene &scene_;
-	const BloomPass &bloom_;
 	ResourceHandle exposure_ = InvalidResourceHandle;
 	const Camera &camera_;
 	const RenderSettings &settings_;

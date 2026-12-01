@@ -1,7 +1,5 @@
 #pragma once
 
-#include "RenderPass.h"
-
 #include "RenderContext.h"
 #include "RenderGraph.h"
 
@@ -16,12 +14,11 @@
 #include <vector>
 
 class Camera;
+class CausticPhotons;
+class FrameGraph;
 class SkyAtmospherePass;
 struct RenderSettings;
 
-// Render-resolution guides written alongside the radiance for DLSS Ray Reconstruction, as this frame's graph resources.
-// The paths write all of them in full every frame, so they are transients, but for the specular hit distance and PSR
-// outcome, which the paths read back the next frame.
 struct PathTracerGuides
 {
 	rg::ResourceId diffuseAlbedo; // RGBA8
@@ -40,48 +37,23 @@ struct PathTracerGuides
 	rg::ResourceId psrOutcome;
 };
 
-// Traces one path per pixel into an HDR radiance target (RGBA16F) using the DXR pipeline in
-// PathTracer.slang, at the render context's render resolution. With rayReconstruction set it
-// also writes PathTracerGuides and jitters the camera along the DLSS Halton sequence instead of
-// randomly. With RenderSettings::shaderExecutionReordering on a device with DXR 1.2 it traces with
-// the SER pipeline instead. While the sky atmosphere is on, it traces with the ATMOSPHERE permutation,
-// which takes its sky and sunlight from the atmosphere's LUTs and scatters sunlight in the scene's air.
-// With RenderSettings::opacityMicromaps on a scene that has them, it traces the micromap TLAS with the
-// OPACITY_MICROMAPS permutation. With rayReconstruction and RenderSettings::primarySurfaceReplacement, the
-// guides follow mirrors and glass in the PSR permutation. With LightSettings::sgImportance, the light tree ranks its
-// nodes by their SG lighting in the SG_LIGHT_TREE permutation.
-// With reference set instead (the REFERENCE permutation) it sums RenderSettings::reference.samplesPerFrame
-// randomly jittered paths per pixel each frame into an accumulation target and outputs their mean, starting
-// over whenever the camera or anything else the image depends on changes, and stops tracing once it has
-// RenderSettings::reference.samples.
-// With RenderSettings::photons on and a sun (not in the reference), it first adapts the photon map and traces caustic
-// photons from it (PhotonRayGen, PathTracer/Photons.slang), then after the paths splats them onto the surfaces the
-// camera sees and adds them to the output (PhotonMap.slang): Adaptive Anisotropic Photon Scattering.
-// Its graph passes: Photons/Map update, Photons/Scan blocks, Photons/Scan totals and Photons/Trace before the paths
-// (with photons), PathTracer/Paths, then Photons/Splat and Photons/Composite (with photons).
-// What a frame builds and nothing reads the next frame is a graph transient: the radiance, the guides but for two, the
-// deferred glass branches, and the photons' prefix sums, records, receivers and splatted sums. The descriptors of those
-// the constants name are only known once the graph has placed them, so the first of the frame's passes to run writes
-// the frame constants.
-class PathTracerPass final : public RenderPass
+class PathTracerPass
 {
 public:
+	// photons: the caustic photons to trace, or null for none. Ignored in the reference, which converges to the path
+	// tracer's own caustics.
 	PathTracerPass(RenderContext *renderContext,
 				   const RenderGPUScene &scene,
 				   const Camera &camera,
 				   const RenderSettings &settings,
 				   const SkyAtmospherePass &atmosphere,
+				   CausticPhotons *photons,
 				   bool rayReconstruction,
 				   bool reference);
-	~PathTracerPass() override;
+	~PathTracerPass();
 
-	void AddPasses(FrameGraph &frame) override;
-
-	// This frame's radiance (RGBA16F), a graph transient: valid from AddPasses until the frame's graph has run.
-	rg::ResourceId GetOutput() const
-	{
-		return output_;
-	}
+	// Returns this frame's radiance (RGBA16F), a graph transient.
+	rg::ResourceId AddPasses(FrameGraph &frame);
 
 	// This frame's guides, DLSS-RR only.
 	const PathTracerGuides &GetGuides() const
@@ -97,9 +69,6 @@ public:
 		exposure_[1] = odd;
 	}
 
-	// The lights LensFlarePass may draw a flare for, whose irradiance at the camera FlareRayGen measures after the
-	// paths (the "LensFlare/Visibility" graph pass, while RenderSettings::lensFlare is on). candidates and samples are
-	// static SRVs, results a persistent UAV, all read through FrameConstants by descriptor.
 	struct FlareVisibility
 	{
 		ResourceHandle candidates = InvalidResourceHandle; // GpuFlareCandidate
@@ -202,12 +171,6 @@ private:
 	ResourceHandle CreateTarget(Format format, const char *debugName) const;
 	// A render-resolution target of this frame's graph.
 	rg::ResourceId CreateTransientTarget(FrameGraph &frame, Format format, const char *debugName) const;
-	// Fills constants.photons for this frame (the photon map over the casters), enabled or not, and says whether the
-	// photon map starts over.
-	void PreparePhotons(FrameConstants &constants, bool sunActive, float sunAngularRadius);
-	// The photon buffers kept from frame to frame, made zeroed on first use.
-	void CreatePhotonBuffers();
-
 	RenderContext *renderContext_ = nullptr;
 	const RenderGPUScene &scene_;
 	const Camera &camera_;
@@ -233,57 +196,7 @@ private:
 	ResourceHandle cameraState_ = InvalidResourceHandle; // GpuCameraState per pixel, DLSS-RR only
 	ResourceHandle exposure_[2] = { InvalidResourceHandle, InvalidResourceHandle };
 	FlareVisibility flare_;
-
-	// Caustic photons (created on first use): the photon map's shares (two, last frame's and this one's), running sums,
-	// feedback and coverage (and its sums, two), the photon records, and per pixel the receivers and the splatted
-	// irradiance. The caster rectangles per frame in flight.
-	enum PhotonPass
-	{
-		PhotonPassUpdate,
-		PhotonPassScanBlocks,
-		PhotonPassScanTotals,
-		PhotonPassSplat,
-		PhotonPassComposite,
-		PhotonPassCount
-	};
-	PipelineHandle photonPipelines_[PhotonPassCount] = {};
-	PhotonPassConstants PhotonPassConstantsForFrame() const;
-	// Binds a photon map pass, with this frame's transients' descriptors in its constants.
-	void BindPhotonPass(RenderContext &rc,
-						PhotonPass pass,
-						ResourceHandle constantBuffer,
-						const PhotonPassConstants &constants) const;
-	// PhotonMap.slang's passes before the photons are traced: the map adapted, then scanned.
-	// writeConstants writes the frame constants if no pass has yet. Without active, the passes do nothing.
-	void AddPhotonMapPasses(FrameGraph &frame,
-							ResourceHandle constantBuffer,
-							const PhotonPassConstants &constants,
-							const std::function<void(RenderContext &)> &writeConstants,
-							bool active);
-	// Kept from frame to frame: the shares, the block sums (whose total the next update reads), the feedback and the
-	// coverage.
-	ResourceHandle photonDensity_[2] = { InvalidResourceHandle, InvalidResourceHandle };
-	ResourceHandle photonBlockPrefix_ = InvalidResourceHandle;
-	ResourceHandle photonFeedback_ = InvalidResourceHandle;
-	ResourceHandle photonCoverage_ = InvalidResourceHandle;
-	ResourceHandle photonCoverageSums_ = InvalidResourceHandle;
-	// This frame's transients, while photons run.
-	rg::ResourceId photonTexelPrefix_;
-	rg::ResourceId photonRecords_;
-	rg::ResourceId photonRecordCount_;
-	rg::ResourceId photonReceivers_;
-	rg::ResourceId photonCaustics_;
-	std::vector<ResourceHandle> photonRects_;
-	std::vector<RenderGPUScene::PhotonCaster> photonCasters_;
-	std::vector<GpuPhotonRect> photonRectData_;
-	bool photonMapValid_ = false; // photons ran last frame with this map
-	bool photonReset_ = false; // this frame's photon map starts over
-	uint photonParity_ = 0; // which of the two shares and coverage sums is this frame's
-	uint photonResetCount_ = 0;
-	bool photonAdaptive_ = true; // the last frame's PhotonSettings::adaptive
-	float3 photonSunDirection_ = { 0.0f, 0.0f, 0.0f }; // the map's plane and square, a change of which starts it over
-	float2 photonMapOrigin_ = { 0.0f, 0.0f };
-	float photonMapScale_ = 0.0f;
+	CausticPhotons *const photons_; // null without caustic photons, and in the reference
 	std::vector<ResourceHandle> frameConstants_; // one per frame in flight, CPU-written each frame
 	uint width_ = 0;
 	uint height_ = 0;

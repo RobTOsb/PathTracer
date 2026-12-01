@@ -1,13 +1,12 @@
 #pragma once
 
-#include "RenderPass.h"
-
 #include <chrono>
 #include <cstdint>
 #include <memory>
 
 class Camera;
 class FrameGenerationPass;
+class FrameGraph;
 class PathTracerPass;
 class Streamline;
 class RenderContext;
@@ -19,16 +18,9 @@ namespace rg
 	class RenderGraph;
 }
 
-// The settings UI and the stats window. BuildUI runs at the start of the frame, before anything reads the settings,
-// so that they hold still while the frame is recorded and while the graph runs its callbacks later on; the pass
-// only draws what BuildUI made over the back buffer, or, while DLSS Frame Generation is on, leaves that to its
-// FrameGenerationPass.
-class ImGuiPass final : public RenderPass
+class ImGuiPass
 {
 public:
-	// Streamline's support greys out the DLSS controls it has no feature for, and its frame generation state is shown.
-	// frameGeneration, null without DLSS-RR, draws the UI while frame generation is on. The path tracer reports the
-	// reference's progress, and the graph its passes' GPU times.
 	ImGuiPass(RenderSettings &settings,
 			  const Camera &camera,
 			  const Streamline &streamline,
@@ -36,12 +28,12 @@ public:
 			  const RenderGPUScene &scene,
 			  const PathTracerPass &pathTracer,
 			  const rg::RenderGraph &graph);
-	~ImGuiPass() override;
+	~ImGuiPass();
 
 	// Starts the ImGui frame and builds the windows, which may change the settings.
 	void BuildUI(RenderContext *renderContext);
 
-	void AddPasses(FrameGraph &frame) override;
+	void AddPasses(FrameGraph &frame);
 
 private:
 	// The frame rate, memory and pass timings, in a window of their own.

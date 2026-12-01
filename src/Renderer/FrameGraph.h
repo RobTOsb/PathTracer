@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CpuProfiler.h"
 #include "RenderGraph.h"
 
 #include <string>
@@ -25,9 +26,18 @@ public:
 	// compute is on, then back to graphics for the rest, with a Submit() after the TLAS and light tree.
 	QueueType queue = QueueType::Graphics;
 
+	// Each pass's callback is a CPU profile scope of its own name, inside Execute's.
 	rg::PassId AddPass(rg::Pass pass)
 	{
 		pass.queue = queue;
+		if (pass.execute)
+		{
+			pass.execute = [execute = std::move(pass.execute), name = pass.name](rg::PassContext &ctx)
+			{
+				CpuScope scope(name.c_str());
+				execute(ctx);
+			};
+		}
 		return graph.AddPass(std::move(pass));
 	}
 

@@ -1,20 +1,21 @@
 #pragma once
 
-#include "RenderPass.h"
-
 #include "RenderContext.h"
+#include "RenderGraph.h"
 
 #include <chrono>
 
+class FrameGraph;
 struct RenderSettings;
 
-class AutoExposurePass final : public RenderPass
+class AutoExposurePass
 {
 public:
-	AutoExposurePass(RenderContext *renderContext, HdrSource hdrInput, const RenderSettings &settings);
-	~AutoExposurePass() override;
+	AutoExposurePass(RenderContext *renderContext, const RenderSettings &settings);
+	~AutoExposurePass();
 
-	void AddPasses(FrameGraph &frame) override;
+	// Measures hdrInput, this frame's HDR image (DLSS-RR's output or the path tracer's), into the exposure buffer.
+	void AddPasses(FrameGraph &frame, rg::ResourceId hdrInput);
 
 	ResourceHandle GetExposure() const
 	{
@@ -31,7 +32,6 @@ public:
 
 private:
 	RenderContext *renderContext_ = nullptr;
-	HdrSource hdrInput_;
 	const RenderSettings &settings_;
 
 	PipelineHandle histogramPipeline_ = InvalidPipelineHandle;

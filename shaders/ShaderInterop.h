@@ -3,6 +3,7 @@
 
 #ifdef __cplusplus
 #include <algorithm>
+#include <cmath>
 #include <math.h>
 #include <cstddef>
 #include <cstring>

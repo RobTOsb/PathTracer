@@ -1,6 +1,5 @@
 #include "TonemapPass.h"
 
-#include "BloomPass.h"
 #include "FilmLut.h"
 #include "FrameGraph.h"
 #include "PathTracerInterop.h"
@@ -19,11 +18,8 @@ namespace
 	constexpr uint32_t kGroupSize = 8;
 }
 
-TonemapPass::TonemapPass(RenderContext *renderContext,
-						 const BloomPass &bloom,
-						 ResourceHandle exposure,
-						 const RenderSettings &settings) :
-	renderContext_(renderContext), bloom_(bloom), exposure_(exposure), settings_(settings)
+TonemapPass::TonemapPass(RenderContext *renderContext, ResourceHandle exposure, const RenderSettings &settings) :
+	renderContext_(renderContext), exposure_(exposure), settings_(settings)
 {
 	pipeline_ = renderContext->CreateComputePipeline(PATHTRACER_SHADER_DIR "Tonemap.slang", "main");
 	if (pipeline_ == InvalidPipelineHandle)
@@ -109,7 +105,7 @@ const TonemapPass::FilmLutTexture &TonemapPass::GetFilmLut(int index)
 	return lut.failed ? identityLut_ : lut;
 }
 
-void TonemapPass::AddPasses(FrameGraph &frame)
+void TonemapPass::AddPasses(FrameGraph &frame, rg::ResourceId hdr)
 {
 	TonemapConstants constants = {};
 	constants.toneMapOperator = static_cast<uint>(settings_.toneMapOperator);
@@ -127,7 +123,8 @@ void TonemapPass::AddPasses(FrameGraph &frame)
 	constants.vignettePower = settings_.vignette ? std::max(settings_.vignetteStrength, 0.0f) : 0.0f;
 	const FilmLutTexture &filmLut = GetFilmLut(settings_.filmLut);
 	const ResourceHandle filmLutTexture = filmLut.texture;
-	constants.filmLutStrength = filmLut.texture != identityLut_.texture ? std::clamp(settings_.filmLutStrength, 0.0f, 1.0f) : 0.0f;
+	constants.filmLutStrength =
+			filmLut.texture != identityLut_.texture ? std::clamp(settings_.filmLutStrength, 0.0f, 1.0f) : 0.0f;
 	constants.filmLutSize = static_cast<float>(filmLut.size);
 	if (settings_.filmGrainFps > 0.0f)
 	{
@@ -142,32 +139,31 @@ void TonemapPass::AddPasses(FrameGraph &frame)
 	desc.format = format_;
 	desc.debugName = "Tonemap_LDR";
 	const rg::ResourceId ldr = frame.graph.CreateTexture(desc);
-	const rg::ResourceId hdr = bloom_.GetOutput();
 	const rg::ResourceId exposure = frame.ImportBuffer(exposure_, "AutoExposure_Exposure");
 
 	// The shader reads its input through a UAV.
 	frame.AddPass(rg::Pass::Compute("Tonemap")
-								.Use(hdr, rg::Access::ComputeShaderReadWrite)
-								.Use(exposure, rg::Access::ComputeShaderReadWrite)
-								.Writes(ldr)
-								.Executes(
-										[this, constants, hdr, ldr, exposure, filmLutTexture](rg::PassContext &ctx)
-										{
-											ctx.rc.SetComputePipeline(pipeline_);
-											ctx.rc.SetCompute32BitConstants(&constants, sizeof(constants) / sizeof(uint32_t));
-											ctx.rc.SetComputeUAV(0, ctx.Get(hdr));
-											ctx.rc.SetComputeUAV(1, ctx.Get(ldr));
-											ctx.rc.SetComputeUAV(2, ctx.Get(exposure));
-											ctx.rc.SetComputeSRVByName("g_FilmLut", filmLutTexture);
-											ctx.rc.Dispatch((width_ + kGroupSize - 1) / kGroupSize,
-															(height_ + kGroupSize - 1) / kGroupSize,
-															1);
-										}));
+						  .Use(hdr, rg::Access::ComputeShaderReadWrite)
+						  .Use(exposure, rg::Access::ComputeShaderReadWrite)
+						  .Writes(ldr)
+						  .Executes(
+								  [this, constants, hdr, ldr, exposure, filmLutTexture](rg::PassContext &ctx)
+								  {
+									  ctx.rc.SetComputePipeline(pipeline_);
+									  ctx.rc.SetCompute32BitConstants(&constants, sizeof(constants) / sizeof(uint32_t));
+									  ctx.rc.SetComputeUAV(0, ctx.Get(hdr));
+									  ctx.rc.SetComputeUAV(1, ctx.Get(ldr));
+									  ctx.rc.SetComputeUAV(2, ctx.Get(exposure));
+									  ctx.rc.SetComputeSRVByName("g_FilmLut", filmLutTexture);
+									  ctx.rc.Dispatch((width_ + kGroupSize - 1) / kGroupSize,
+													  (height_ + kGroupSize - 1) / kGroupSize,
+													  1);
+								  }));
 
 	const rg::ResourceId backBuffer = frame.backBuffer;
 	frame.AddPass(rg::Pass::Copy("Tonemap/Copy to back buffer")
-								.Reads(ldr)
-								.Writes(backBuffer)
-								.Executes([ldr, backBuffer](rg::PassContext &ctx)
-										  { ctx.rc.CopyTexture(ctx.Get(backBuffer), ctx.Get(ldr)); }));
+						  .Reads(ldr)
+						  .Writes(backBuffer)
+						  .Executes([ldr, backBuffer](rg::PassContext &ctx)
+									{ ctx.rc.CopyTexture(ctx.Get(backBuffer), ctx.Get(ldr)); }));
 }

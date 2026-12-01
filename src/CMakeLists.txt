@@ -7,6 +7,8 @@ add_executable(PathTracer
     Scene/RenderGPUScene.cpp
     Scene/SceneCache.cpp
     Scene/LightTreeBuilder.cpp
+    Renderer/Renderer.cpp
+    Renderer/CausticPhotons.cpp
     Renderer/PathTracerPass.cpp
     Renderer/SkyAtmospherePass.cpp
     Renderer/DLSSPass.cpp

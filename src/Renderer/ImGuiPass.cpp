@@ -1,6 +1,7 @@
 #include "ImGuiPass.h"
 
 #include "Camera.h"
+#include "CpuProfiler.h"
 #include "FilmLut.h"
 #include "FrameGenerationPass.h"
 #include "FrameGraph.h"
@@ -31,10 +32,8 @@ namespace
 
 	// Operators Tonemap.slang implements.
 	constexpr ToneMapperEntry kToneMappers[] = {
-		{ TONEMAP_ACES_FITTED, "ACES (fitted)" },
-		{ TONEMAP_KHRONOS_PBR_NEUTRAL, "Khronos PBR Neutral" },
-		{ TONEMAP_REINHARD, "Reinhard" },
-		{ TONEMAP_NEUTWO, "Neutwo" },
+		{ TONEMAP_ACES_FITTED, "ACES (fitted)" }, { TONEMAP_KHRONOS_PBR_NEUTRAL, "Khronos PBR Neutral" },
+		{ TONEMAP_REINHARD, "Reinhard" },		  { TONEMAP_NEUTWO, "Neutwo" },
 		{ TONEMAP_OFF, "Off (clamp)" },
 	};
 
@@ -155,9 +154,9 @@ namespace
 	void MemoryUI(const GPUMemoryStats &stats)
 	{
 		const GPUMemorySegment &local = stats.local;
-		const float fraction =
-				local.budgetBytes > 0 ? static_cast<float>(static_cast<double>(local.usageBytes) / local.budgetBytes)
-									  : 0.0f;
+		const float fraction = local.budgetBytes > 0
+									   ? static_cast<float>(static_cast<double>(local.usageBytes) / local.budgetBytes)
+									   : 0.0f;
 		char overlay[96];
 		snprintf(overlay,
 				 sizeof(overlay),
@@ -168,8 +167,8 @@ namespace
 		ImGui::SetItemTooltip("This process's video memory against the budget the OS gives it, past which it "
 							  "starts paging to system memory");
 
-		constexpr ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
-											   ImGuiTableFlags_SizingStretchProp;
+		constexpr ImGuiTableFlags tableFlags =
+				ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp;
 		if (ImGui::BeginTable("Segments", 5, tableFlags))
 		{
 			ImGui::TableSetupColumn("Segment");
@@ -417,6 +416,63 @@ namespace
 		}
 		ImGui::EndTable();
 	}
+
+	// One CPU scope and, open, the ones inside it that ran lately.
+	void CpuScopeRow(const CpuProfiler &profiler, uint32_t index)
+	{
+		const CpuProfiler::Scope &scope = profiler.GetScopes()[index];
+		if (!profiler.IsRecent(scope))
+		{
+			return;
+		}
+		const bool parent = std::any_of(scope.children.begin(),
+										scope.children.end(),
+										[&](uint32_t child) { return profiler.IsRecent(profiler.GetScopes()[child]); });
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::PushID(static_cast<int>(index));
+		const bool open = ImGui::TreeNodeEx(scope.name.c_str(),
+											parent ? ImGuiTreeNodeFlags_None
+												   : ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen);
+		ImGui::TableNextColumn();
+		ImGui::Text("%6.2f", scope.stats.averageMs);
+		ImGui::TableNextColumn();
+		ImGui::Text("%6.2f", scope.stats.medianMs);
+		ImGui::TableNextColumn();
+		ImGui::Text("%6.2f", scope.stats.maxMs);
+		if (parent && open)
+		{
+			for (const uint32_t child: scope.children)
+			{
+				CpuScopeRow(profiler, child);
+			}
+			ImGui::TreePop();
+		}
+		ImGui::PopID();
+	}
+
+	// The main thread's scopes, as a tree in the order they first ran. Each pass's recording is inside Execute graph.
+	void CpuScopeTable(const CpuProfiler &profiler)
+	{
+		if (!ImGui::BeginTable("CPU timings", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg))
+		{
+			return;
+		}
+		ImGui::TableSetupColumn("CPU time (main thread)", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Avg ms");
+		ImGui::TableSetupColumn("Median ms");
+		ImGui::TableSetupColumn("Max ms");
+		ImGui::TableHeadersRow();
+		const std::vector<CpuProfiler::Scope> &scopes = profiler.GetScopes();
+		for (uint32_t i = 0; i < scopes.size(); ++i)
+		{
+			if (scopes[i].parent == CpuProfiler::kNone)
+			{
+				CpuScopeRow(profiler, i);
+			}
+		}
+		ImGui::EndTable();
+	}
 } // namespace
 
 ImGuiPass::ImGuiPass(RenderSettings &settings,
@@ -427,8 +483,8 @@ ImGuiPass::ImGuiPass(RenderSettings &settings,
 					 const PathTracerPass &pathTracer,
 					 const rg::RenderGraph &graph) :
 	settings_(settings), camera_(camera), streamline_(streamline),
-	rayReconstructionSupported_(streamline.IsRayReconstructionSupported()), frameGeneration_(std::move(frameGeneration)),
-	scene_(scene), pathTracer_(pathTracer), graph_(graph)
+	rayReconstructionSupported_(streamline.IsRayReconstructionSupported()),
+	frameGeneration_(std::move(frameGeneration)), scene_(scene), pathTracer_(pathTracer), graph_(graph)
 {
 }
 
@@ -443,14 +499,14 @@ void ImGuiPass::AddPasses(FrameGraph &frame)
 	}
 	const rg::ResourceId backBuffer = frame.backBuffer;
 	frame.AddPass(rg::Pass::Graphics("ImGui")
-								.Use(backBuffer, rg::Access::ColourAttachment)
-								.Executes(
-										[backBuffer](rg::PassContext &ctx)
-										{
-											const Resource renderTarget = ctx.GetResource(backBuffer);
-											ctx.rc.SetRenderTargets(&renderTarget, 1);
-											ctx.rc.ImguiRender();
-										}));
+						  .Use(backBuffer, rg::Access::ColourAttachment)
+						  .Executes(
+								  [backBuffer](rg::PassContext &ctx)
+								  {
+									  const Resource renderTarget = ctx.GetResource(backBuffer);
+									  ctx.rc.SetRenderTargets(&renderTarget, 1);
+									  ctx.rc.ImguiRender();
+								  }));
 }
 
 void ImGuiPass::BuildFrameGenerationUI(bool reference)
@@ -540,7 +596,8 @@ void ImGuiPass::UpdateFrameRates()
 	// DLSS-G's count for the last present: the rendered frame and the generated ones it actually showed, which may be
 	// fewer than asked for when it drops one. 1 without frame generation.
 	++renderedInWindow_;
-	presentedInWindow_ += streamline_.IsFrameGenerationOn() ? streamline_.GetFrameGenerationState().framesPresented : 1u;
+	presentedInWindow_ +=
+			streamline_.IsFrameGenerationOn() ? streamline_.GetFrameGenerationState().framesPresented : 1u;
 	const auto now = std::chrono::steady_clock::now();
 	const float seconds = std::chrono::duration<float>(now - rateWindowStart_).count();
 	if (seconds >= 0.5f)
@@ -598,6 +655,19 @@ void ImGuiPass::BuildStatsWindow(RenderContext *renderContext)
 	{
 		ImGui::Text("GPU frame %.2f ms (median %.2f)", frame->averageMs, frame->medianMs);
 	}
+	// The main thread's busy time leaves out what it spent blocked (the frame fence, Reflex); the process counts every
+	// thread, the driver's and Streamline's included. 100% is one core.
+	const CpuProfiler &cpu = CpuProfiler::Get();
+	const CpuProfiler::Usage &usage = cpu.GetUsage();
+	ImGui::Text("CPU frame %.2f ms (median %.2f), main thread busy %.2f ms",
+				cpu.GetFrameStats().averageMs,
+				cpu.GetFrameStats().medianMs,
+				usage.mainThreadMsPerFrame);
+	ImGui::Text("CPU use: process %.0f%% (%.1f of %u cores), main thread %.0f%%",
+				usage.processPercent,
+				usage.processPercent * 0.01f,
+				usage.logicalCores,
+				usage.mainThreadPercent);
 
 	ImGui::Separator();
 	const std::vector<rg::PassTiming> timings = graph_.GetPassTimings(*renderContext);
@@ -606,6 +676,9 @@ void ImGuiPass::BuildStatsWindow(RenderContext *renderContext)
 				graph_.GetTotalBatchCount(),
 				FormatBytes(graph_.GetTransientMemorySize()).text);
 	PassTimingTable(timings);
+
+	ImGui::Separator();
+	CpuScopeTable(cpu);
 	ImGui::End();
 }
 
@@ -693,13 +766,14 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		}
 	}
 
-		if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		const uint32_t stillCameras = scene_.GetStillCameraCount();
 		if (stillCameras > 0)
 		{
 			char label[32];
-			const auto viewName = [&label](uint32_t view) {
+			const auto viewName = [&label](uint32_t view)
+			{
 				if (view == 0)
 				{
 					return "User";
@@ -759,21 +833,24 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::BeginDisabled(!settings_.primarySurfaceReplacement);
 		ImGui::SliderFloat("Mirror and glass roughness", &settings_.psrMaxRoughness, 0.0f, 0.3f, "%.3f");
 		ImGui::Checkbox("Chains take the stronger lobe", &settings_.psrStrongerLobe);
-		ImGui::SetItemTooltip("Past the first surface, the path through smooth glass always takes the lobe the guides "
-							  "follow (mostly the refraction), so they never keep last frame's when it would have taken "
-							  "the other. Leaves out that other lobe's light: the glass's faint internal reflections");
+		ImGui::SetItemTooltip(
+				"Past the first surface, the path through smooth glass always takes the lobe the guides "
+				"follow (mostly the refraction), so they never keep last frame's when it would have taken "
+				"the other. Leaves out that other lobe's light: the glass's faint internal reflections");
 		ImGui::Checkbox("Curved mirrors and glass", &settings_.psrCurvedSurfaces);
-		ImGui::SetItemTooltip("Motion vectors traced through the curvature of the mirrors and glass (ray differentials), "
-							  "so curved ones keep PSR. Off: only those that barely bend the image keep it");
+		ImGui::SetItemTooltip(
+				"Motion vectors traced through the curvature of the mirrors and glass (ray differentials), "
+				"so curved ones keep PSR. Off: only those that barely bend the image keep it");
 		ImGui::BeginDisabled(!settings_.psrCurvedSurfaces);
 		ImGui::SliderFloat("Max minification", &settings_.psrMaxMinification, 1.0f, 64.0f, "%.1f");
 		ImGui::SetItemTooltip("How far a curved chain may shrink the image of the surface it shows before PSR gives up "
 							  "on it, its detail then being finer than a pixel");
 		ImGui::EndDisabled();
 		ImGui::Checkbox("Chains into the sky", &settings_.psrSky);
-		ImGui::SetItemTooltip("A mirror or glass chain that leaves into the sky puts the sky in the guides' place, "
-							  "moving as the chain turns it, instead of keeping the mirror's or glass's own motion. "
-							  "Off: what such chains show (stars, distant lights through glass) moves with the surface");
+		ImGui::SetItemTooltip(
+				"A mirror or glass chain that leaves into the sky puts the sky in the guides' place, "
+				"moving as the chain turns it, instead of keeping the mirror's or glass's own motion. "
+				"Off: what such chains show (stars, distant lights through glass) moves with the surface");
 		ImGui::EndDisabled();
 		ImGui::SliderFloat("Specular MV max roughness", &settings_.specularMotionMaxRoughness, 0.0f, 1.0f, "%.2f");
 		ImGui::SetItemTooltip("Surfaces at most this rough get specular motion vectors that follow their reflection, "
@@ -787,23 +864,29 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SliderFloat("Hold max roughness", &settings_.holdHitDistanceMaxRoughness, 0.0f, 1.0f, "%.2f");
 		ImGui::EndDisabled();
 		ImGui::Checkbox("Moving shadow mask", &settings_.shadowChangeMask);
-		ImGui::SetItemTooltip("While the animation moves things, traces each pixel's light sample shadow ray in last "
-							  "frame's TLAS too, and where its shadow changed tells DLSS-RR to favour the current frame "
-							  "over its history, so moving shadows do not ghost");
+		ImGui::SetItemTooltip(
+				"While the animation moves things, traces each pixel's light sample shadow ray in last "
+				"frame's TLAS too, and where its shadow changed tells DLSS-RR to favour the current frame "
+				"over its history, so moving shadows do not ghost");
 		ImGui::BeginDisabled(settings_.rrPreset != DLSSRayReconstructionPreset::PresetF);
 		ImGui::SliderFloat("Reflection responsivity", &settings_.reflectionResponsivity, 0.0f, 1.0f, "%.2f");
 		ImGui::SetItemTooltip("Preset F only. Tells DLSS-RR to keep less history on smooth reflectors the camera sees, "
 							  "this much at a mirror, so bright reflections do not blur and trail across a polished "
 							  "surface in motion. Too much may flicker. 0 = off");
-		ImGui::SliderFloat("Responsivity max roughness", &settings_.reflectionResponsivityMaxRoughness, 0.01f, 1.0f, "%.2f");
+		ImGui::SliderFloat("Responsivity max roughness",
+						   &settings_.reflectionResponsivityMaxRoughness,
+						   0.01f,
+						   1.0f,
+						   "%.2f");
 		ImGui::SetItemTooltip("The responsivity falls to none at reflectors this (perceptually) rough");
 		ImGui::EndDisabled();
 		ImGui::SliderInt("Guide samples", &settings_.guideSamples, 0, 8, settings_.guideSamples <= 0 ? "off" : "%d");
-		ImGui::SetItemTooltip("Extra camera rays per pixel, around the jittered sample within a pixel's width, whose "
-							  "surfaces the albedo, normal and roughness guides average in. Geometry finer than a "
-							  "pixel (needles, distant twigs) then gives DLSS-RR a steady mix instead of flipping "
-							  "between leaf and sky with the jitter, which it shows as crawl. Each ray is a closest hit "
-							  "and a material load, no shading. Depth and motion stay the camera ray's. 0 = off");
+		ImGui::SetItemTooltip(
+				"Extra camera rays per pixel, around the jittered sample within a pixel's width, whose "
+				"surfaces the albedo, normal and roughness guides average in. Geometry finer than a "
+				"pixel (needles, distant twigs) then gives DLSS-RR a steady mix instead of flipping "
+				"between leaf and sky with the jitter, which it shows as crawl. Each ray is a closest hit "
+				"and a material load, no shading. Depth and motion stay the camera ray's. 0 = off");
 		EnumCombo("Guide view", kGuideViews, settings_.guideView);
 		ImGui::SetItemTooltip("Shows one of the guides given to DLSS-RR in place of the image, at render resolution");
 		ImGui::BeginDisabled(settings_.guideView == GUIDE_VIEW_OFF);
@@ -812,9 +895,15 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 							  "as heat: where DLSS-RR finds its history does not match. Depth is compared with where "
 							  "last frame's camera would have seen the point. Blue: came from off screen");
 		ImGui::Checkbox("Show held pixels", &settings_.guideViewHeld);
-		ImGui::SetItemTooltip("Tints magenta the pixels that kept last frame's guides this frame, because the path took "
-							  "the weaker lobe of a glass or mirror in their PSR chain");
-		ImGui::SliderFloat("Guide view gain", &settings_.guideViewGain, 0.1f, 100.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+		ImGui::SetItemTooltip(
+				"Tints magenta the pixels that kept last frame's guides this frame, because the path took "
+				"the weaker lobe of a glass or mirror in their PSR chain");
+		ImGui::SliderFloat("Guide view gain",
+						   &settings_.guideViewGain,
+						   0.1f,
+						   100.0f,
+						   "%.1f",
+						   ImGuiSliderFlags_Logarithmic);
 		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 	}
@@ -825,10 +914,22 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 	{
 		SunSettings &sun = settings_.sun;
 		// Drags of 0.1 degrees per pixel, finer than a slider's whole range across its width.
-		ImGui::DragFloat("Azimuth", &sun.azimuthDegrees, 0.1f, -180.0f, 180.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::DragFloat("Azimuth",
+						 &sun.azimuthDegrees,
+						 0.1f,
+						 -180.0f,
+						 180.0f,
+						 "%.1f deg",
+						 ImGuiSliderFlags_AlwaysClamp);
 		// Below the horizon the atmosphere's planet hides the sun, leaving the twilight sky.
 		const float minElevation = settings_.atmosphere.enabled ? -20.0f : 0.0f;
-		ImGui::DragFloat("Elevation", &sun.elevationDegrees, 0.1f, minElevation, 180.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::DragFloat("Elevation",
+						 &sun.elevationDegrees,
+						 0.1f,
+						 minElevation,
+						 180.0f,
+						 "%.1f deg",
+						 ImGuiSliderFlags_AlwaysClamp);
 		ImGui::SliderFloat("Angular radius",
 						   &sun.angularRadiusDegrees,
 						   0.0f,
@@ -848,33 +949,55 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 	{
 		PhotonSettings &photons = settings_.photons;
 		ImGui::Checkbox("Enabled##photons", &photons.enabled);
-		ImGui::SetItemTooltip("Sun photons through smooth glass and mirrors, splatted as anisotropic footprints onto the "
-							  "diffuse surfaces the camera sees directly (Adaptive Anisotropic Photon Scattering). The sun "
-							  "disc found through glass after such a surface is left out, so it is not counted twice; "
-							  "caustics seen through glass or in mirrors are the path tracer's own");
+		ImGui::SetItemTooltip(
+				"Sun photons through smooth glass and mirrors, splatted as anisotropic footprints onto the "
+				"diffuse surfaces the camera sees directly (Adaptive Anisotropic Photon Scattering). The sun "
+				"disc found through glass after such a surface is left out, so it is not counted twice; "
+				"caustics seen through glass or in mirrors are the path tracer's own");
 		ImGui::BeginDisabled(!photons.enabled);
-		ImGui::SliderInt("Photons per frame", &photons.photonsPerFrame, 1024, 4194304, "%d", ImGuiSliderFlags_Logarithmic);
-		ImGui::SliderFloat("Footprint scale##photons", &photons.footprintScale, 0.25f, 8.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
-		ImGui::SetItemTooltip("A photon's footprint is this many times the spacing to its neighbours on its branch across, "
-							  "curved casters, rough lobes and the sun's size included: higher is smoother and blurrier");
+		ImGui::SliderInt("Photons per frame",
+						 &photons.photonsPerFrame,
+						 1024,
+						 4194304,
+						 "%d",
+						 ImGuiSliderFlags_Logarithmic);
+		ImGui::SliderFloat("Footprint scale##photons",
+						   &photons.footprintScale,
+						   0.25f,
+						   8.0f,
+						   "%.2f",
+						   ImGuiSliderFlags_Logarithmic);
+		ImGui::SetItemTooltip(
+				"A photon's footprint is this many times the spacing to its neighbours on its branch across, "
+				"curved casters, rough lobes and the sun's size included: higher is smoother and blurrier");
 		ImGui::SliderFloat("Max roughness##photons", &photons.maxRoughness, 0.0f, 0.5f, "%.2f");
-		ImGui::SetItemTooltip("Lobes below this perceptual roughness pass photons, all of their light up to half of it and "
-							  "less and less from there, the path tracer counting the rest; materials below it cast "
-							  "caustics");
+		ImGui::SetItemTooltip(
+				"Lobes below this perceptual roughness pass photons, all of their light up to half of it and "
+				"less and less from there, the path tracer counting the rest; materials below it cast "
+				"caustics");
 		ImGui::SliderInt("Max bounces##photons", &photons.maxBounces, 1, 16);
 		ImGui::Checkbox("Cull casters to view", &photons.cullToView);
-		ImGui::SetItemTooltip("The photon map spans only the casters whose caustics may land in view, so its texels are "
-							  "finer; mirrors are always kept. A change in that set starts the map over");
+		ImGui::SetItemTooltip(
+				"The photon map spans only the casters whose caustics may land in view, so its texels are "
+				"finer; mirrors are always kept. A change in that set starts the map over");
 		ImGui::Checkbox("Adaptive photon map", &photons.adaptive);
-		ImGui::SetItemTooltip("Each part of the sun's view of the casters gets photons by feedback: more where they land "
-							  "wide on screen, fewer where they land small or out of view, and a share kept for casters "
-							  "out of view");
+		ImGui::SetItemTooltip(
+				"Each part of the sun's view of the casters gets photons by feedback: more where they land "
+				"wide on screen, fewer where they land small or out of view, and a share kept for casters "
+				"out of view");
 		ImGui::BeginDisabled(!photons.adaptive);
-		ImGui::SliderFloat("Target area (pixels)", &photons.targetArea, 0.25f, 64.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
-		ImGui::SetItemTooltip("Pixels a photon should cover on screen: the map moves photons towards where they cover more");
+		ImGui::SliderFloat("Target area (pixels)",
+						   &photons.targetArea,
+						   0.25f,
+						   64.0f,
+						   "%.2f",
+						   ImGuiSliderFlags_Logarithmic);
+		ImGui::SetItemTooltip(
+				"Pixels a photon should cover on screen: the map moves photons towards where they cover more");
 		ImGui::SliderFloat("Temporal weight##photons", &photons.temporalWeight, 0.0f, 1.0f, "%.2f");
-		ImGui::SetItemTooltip("How fast the map follows its feedback, against its neighbourhood's last shares: lower is "
-							  "steadier");
+		ImGui::SetItemTooltip(
+				"How fast the map follows its feedback, against its neighbourhood's last shares: lower is "
+				"steadier");
 		ImGui::EndDisabled();
 		if (ImGui::Button("Reset photon map"))
 		{
@@ -889,7 +1012,9 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::Text("%u instance(s) move", scene_.GetDynamicInstanceCount());
 		if (animation.skinCount > 0)
 		{
-			ImGui::Text("%u skin(s), %u joint(s), %u skinned vertices", animation.skinCount, animation.jointCount,
+			ImGui::Text("%u skin(s), %u joint(s), %u skinned vertices",
+						animation.skinCount,
+						animation.jointCount,
 						animation.skinnedVertices);
 		}
 		if (animation.morphedMeshes > 0)
@@ -903,7 +1028,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::Checkbox("Play", &animation.play);
 		ImGui::SetItemTooltip(animation.skinCount > 0 || animation.morphedMeshes > 0
 									  ? "Rebuilds the TLAS and the deforming meshes' BLASes every frame"
-													  : "Rebuilds the TLAS every frame");
+									  : "Rebuilds the TLAS every frame");
 		ImGui::SliderFloat("Playback speed", &animation.speed, 0.0f, 4.0f, "%.2fx");
 		ImGui::SliderFloat("Time", &animation.seconds, 0.0f, animation.duration, "%.2f s");
 		if (scene_.IsCameraAnimated())
@@ -921,7 +1046,9 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::Text("%u emissive triangle(s), %u of them dynamic",
 					scene_.GetTriangleLightCount(),
 					scene_.GetTriangleLightCount() - scene_.GetStaticLightCount());
-		ImGui::Text("%u point / spot light(s), %u swarm light(s)", scene_.GetPunctualLightCount(), scene_.GetSwarmLightCount());
+		ImGui::Text("%u point / spot light(s), %u swarm light(s)",
+					scene_.GetPunctualLightCount(),
+					scene_.GetSwarmLightCount());
 		if (scene_.IsLightTreeTwoLevel())
 		{
 			ImGui::Text("TLAS over %u BLAS(es), depth %u; deepest BLAS %u (4-wide)",
@@ -971,7 +1098,11 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 							  "lights");
 		ImGui::SameLine();
 		ImGui::BeginDisabled(!lights.farFieldImportance);
-		ImGui::SliderFloat("Min sharpness", &lights.farFieldSharpness, 1.0f, 1000.0f, "%.0f",
+		ImGui::SliderFloat("Min sharpness",
+						   &lights.farFieldSharpness,
+						   1.0f,
+						   1000.0f,
+						   "%.0f",
 						   ImGuiSliderFlags_Logarithmic);
 		ImGui::EndDisabled();
 		ImGui::EndDisabled();
@@ -1030,7 +1161,12 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SliderFloat("Flash rate", &swarms.flashRate, 0.0f, 10.0f, "%.2f / s");
 		ImGui::SetItemTooltip("Flashes per second of a light, on average; each light keeps its own clock. 0 holds "
 							  "each light where its flash is");
-		ImGui::SliderFloat("Intensity##swarms", &swarms.intensity, 1.0e-4f, 10.0f, "%.4f W/sr", ImGuiSliderFlags_Logarithmic);
+		ImGui::SliderFloat("Intensity##swarms",
+						   &swarms.intensity,
+						   1.0e-4f,
+						   10.0f,
+						   "%.4f W/sr",
+						   ImGuiSliderFlags_Logarithmic);
 		ImGui::SetItemTooltip("Radiant intensity of a light at the peak of its flash");
 		ImGui::SliderFloat("Radius##swarms", &swarms.radius, 0.001f, 0.2f, "%.3f", ImGuiSliderFlags_Logarithmic);
 		ImGui::SetItemTooltip("Of a swarm, as a share of the scene's larger horizontal extent");
@@ -1046,20 +1182,23 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		SpecularAASettings &specularAA = settings_.specularAA;
 		ImGui::BeginDisabled(unbiasedReference);
 		ImGui::Checkbox("Enabled##SpecularAA", &specularAA.enabled);
-		ImGui::SetItemTooltip("Widens the glossy lobes of the surfaces the camera sees, directly and in mirrors and "
-							  "through glass, along each axis by how much their normals turn across the pixel's footprint "
-							  "(DLSS-RR builds only), so sub-pixel detail stops speckling. Seen directly (and inside the "
-							  "object seen), lobes with roughness 0 are left alone, so mirrors and smooth glass stay sharp");
+		ImGui::SetItemTooltip(
+				"Widens the glossy lobes of the surfaces the camera sees, directly and in mirrors and "
+				"through glass, along each axis by how much their normals turn across the pixel's footprint "
+				"(DLSS-RR builds only), so sub-pixel detail stops speckling. Seen directly (and inside the "
+				"object seen), lobes with roughness 0 are left alone, so mirrors and smooth glass stay sharp");
 		ImGui::BeginDisabled(!specularAA.enabled);
 		ImGui::SliderFloat("Strength##SpecularAA", &specularAA.strength, 0.0f, 4.0f, "%.2f");
 		ImGui::Checkbox("Normal map variance", &specularAA.normalMaps);
 		ImGui::SetItemTooltip("Toksvig: also widen by the spread of normals that a normal map's mips average away");
 		ImGui::Checkbox("Glass##SpecularAA", &specularAA.glass);
-		ImGui::SetItemTooltip("Also widen glass, so finely rippled or distant glass stops speckling. Glass widened past "
-							  "PSR's roughness limit loses its PSR guides there");
+		ImGui::SetItemTooltip(
+				"Also widen glass, so finely rippled or distant glass stops speckling. Glass widened past "
+				"PSR's roughness limit loses its PSR guides there");
 		ImGui::SliderFloat("Sharp radius", &specularAA.sharpRadiusPixels, 0.0f, 32.0f, "%.1f px");
-		ImGui::SetItemTooltip("Curvature with a radius above this many pixels stays sharp (left to the jitter, as for "
-							  "mirror balls); tighter curvature, like thin tubes and ripples, is widened. 0 widens all");
+		ImGui::SetItemTooltip(
+				"Curvature with a radius above this many pixels stays sharp (left to the jitter, as for "
+				"mirror balls); tighter curvature, like thin tubes and ripples, is widened. 0 widens all");
 		ImGui::SliderFloat("Max alpha^2 added", &specularAA.maxVariance, 0.0f, 1.0f, "%.3f");
 		ImGui::SetItemTooltip("Cap on what each axis of the lobe's GGX alpha^2 grows by");
 		ImGui::EndDisabled();
@@ -1076,10 +1215,20 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		{
 			ImGui::SliderFloat("Altitude", &atmosphere.altitudeKm, 0.0f, 50.0f, "%.2f km");
 			ImGui::SetItemTooltip("Of the scene's origin above the ground");
-			ImGui::SliderFloat("Scene air scale", &atmosphere.sceneAirScale, 0.0f, 10000.0f, "%.4g", ImGuiSliderFlags_Logarithmic);
+			ImGui::SliderFloat("Scene air scale",
+							   &atmosphere.sceneAirScale,
+							   0.0f,
+							   10000.0f,
+							   "%.4g",
+							   ImGuiSliderFlags_Logarithmic);
 			ImGui::SetItemTooltip("How many times denser than real air the scene's molecules are (Rayleigh scattering "
 								  "and ozone): a nearly even blue fog; 1 = physical, the sky is unaffected");
-			ImGui::SliderFloat("Scene haze scale", &atmosphere.sceneHazeScale, 0.0f, 10000.0f, "%.4g", ImGuiSliderFlags_Logarithmic);
+			ImGui::SliderFloat("Scene haze scale",
+							   &atmosphere.sceneHazeScale,
+							   0.0f,
+							   10000.0f,
+							   "%.4g",
+							   ImGuiSliderFlags_Logarithmic);
 			ImGui::SetItemTooltip("How many times denser than real air the scene's aerosols are (Mie scattering): the "
 								  "dust and haze that show light shafts; 1 = physical, the sky is unaffected");
 			ImGui::SliderInt("In-scattering segments", &atmosphere.inScatterSegments, 0, 8);
@@ -1093,25 +1242,32 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 								  "shadow ray in a random direction reaches the sky, so enclosed spaces stay clear");
 			if (atmosphere.skyVisibility)
 			{
-				ImGui::SliderFloat("Sky visibility distance", &atmosphere.skyVisibilityDistance, 0.0f, 10000.0f, "%.0f m",
+				ImGui::SliderFloat("Sky visibility distance",
+								   &atmosphere.skyVisibilityDistance,
+								   0.0f,
+								   10000.0f,
+								   "%.0f m",
 								   ImGuiSliderFlags_Logarithmic);
-				ImGui::SetItemTooltip("How far the sky visibility ray looks for occluders, 0 for all the way to the sky. "
-									  "It is traced only on segments the camera looks along");
+				ImGui::SetItemTooltip(
+						"How far the sky visibility ray looks for occluders, 0 for all the way to the sky. "
+						"It is traced only on segments the camera looks along");
 			}
 			ImGui::Checkbox("Fog-aware guides", &atmosphere.fogGuides);
 			ImGui::SetItemTooltip("DLSS-RR's guides fade with the air's transmittance to the surface: towards a white "
 								  "albedo, no reflection and full roughness as haze covers it, so the haze's light is "
 								  "denoised as a smooth signal instead of lighting on the surface behind it");
 			ImGui::Checkbox("Sky sampling", &atmosphere.skySampling);
-			ImGui::SetItemTooltip("Light samples also go to the sky without the sun, in proportion to its brightness "
-								  "(an importance map rebuilt each frame), weighed against BSDF sampling. Off leaves the "
-								  "sky to BSDF sampling alone");
+			ImGui::SetItemTooltip(
+					"Light samples also go to the sky without the sun, in proportion to its brightness "
+					"(an importance map rebuilt each frame), weighed against BSDF sampling. Off leaves the "
+					"sky to BSDF sampling alone");
 			if (atmosphere.skySampling)
 			{
 				ImGui::SliderFloat("Min sky sample share", &atmosphere.skySampleShare, 0.0f, 1.0f, "%.2f");
-				ImGui::SetItemTooltip("The sun and the sky split their light samples by how much light each gives the "
-									  "surface (the sun by its angle and the clouds' shadow); the sky keeps at least this "
-									  "part, and all of them once the sun has set");
+				ImGui::SetItemTooltip(
+						"The sun and the sky split their light samples by how much light each gives the "
+						"surface (the sun by its angle and the clouds' shadow); the sky keeps at least this "
+						"part, and all of them once the sun has set");
 			}
 			ImGui::SliderFloat("Rayleigh scale", &atmosphere.rayleighScale, 0.0f, 10.0f, "%.2f");
 			ImGui::SliderFloat("Mie scale", &atmosphere.mieScale, 0.0f, 50.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
@@ -1131,20 +1287,28 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 				ImGui::SetItemTooltip("Only cumulus reach it, stratus stay in the lowest 30%% of the layer");
 				ImGui::SliderFloat("Coverage", &clouds.coverage, 0.0f, 1.0f, "%.2f");
 				ImGui::SetItemTooltip("Added to the weather map's, from patchy at 0 to overcast at 1");
-				ImGui::SliderFloat("Cloud density", &clouds.density, 0.01f, 100.0f, "%.3g /km", ImGuiSliderFlags_Logarithmic);
+				ImGui::SliderFloat("Cloud density",
+								   &clouds.density,
+								   0.01f,
+								   100.0f,
+								   "%.3g /km",
+								   ImGuiSliderFlags_Logarithmic);
 				ImGui::SetItemTooltip("Extinction where the cloud is densest");
 				ImGui::SliderFloat("Wind speed", &clouds.windSpeed, 0.0f, 100.0f, "%.1f m/s");
 				ImGui::SetItemTooltip("Still in the reference");
 				ImGui::SliderFloat("Wind direction", &clouds.windDirectionDegrees, -180.0f, 180.0f, "%.0f deg");
 				ImGui::SliderInt("View steps", &clouds.viewSteps, 1, 256);
-				ImGui::SetItemTooltip("Most march steps through the clouds of rays the camera sees through (0.2 km apart "
-									  "where fewer reach across the layer)");
+				ImGui::SetItemTooltip(
+						"Most march steps through the clouds of rays the camera sees through (0.2 km apart "
+						"where fewer reach across the layer)");
 				ImGui::SliderInt("Indirect steps", &clouds.indirectSteps, 1, 128);
-				ImGui::SetItemTooltip("Most march steps through the clouds of every other ray that leaves the scene (with "
-									  "the indirect panorama, only in the reference)");
+				ImGui::SetItemTooltip(
+						"Most march steps through the clouds of every other ray that leaves the scene (with "
+						"the indirect panorama, only in the reference)");
 				ImGui::Checkbox("Indirect panorama", &clouds.indirectPanorama);
-				ImGui::SetItemTooltip("Rays whose sky the camera does not see, not even in a mirror, read the cloudy sky "
-									  "from a panorama rendered from the camera each frame instead of marching the clouds");
+				ImGui::SetItemTooltip(
+						"Rays whose sky the camera does not see, not even in a mirror, read the cloudy sky "
+						"from a panorama rendered from the camera each frame instead of marching the clouds");
 			}
 		}
 		else
@@ -1166,13 +1330,24 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SetItemTooltip("Firefly clamp: each indirect light contribution is scaled down to at most this in its "
 							  "brightest channel (biased darker)");
 		ImGui::BeginDisabled(!settings_.clampIndirect);
-		ImGui::SliderFloat("Indirect clamp", &settings_.indirectClampValue, 0.1f, 1000.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+		ImGui::SliderFloat("Indirect clamp",
+						   &settings_.indirectClampValue,
+						   0.1f,
+						   1000.0f,
+						   "%.2f",
+						   ImGuiSliderFlags_Logarithmic);
 		ImGui::EndDisabled();
 		ImGui::Checkbox("Clamp direct", &settings_.clampDirect);
-		ImGui::SetItemTooltip("Firefly clamp for the light the visible surface scatters (sparkling highlights on glossy "
-							  "metal and rough glass). Lights seen directly or in mirror-like surfaces are not clamped");
+		ImGui::SetItemTooltip(
+				"Firefly clamp for the light the visible surface scatters (sparkling highlights on glossy "
+				"metal and rough glass). Lights seen directly or in mirror-like surfaces are not clamped");
 		ImGui::BeginDisabled(!settings_.clampDirect);
-		ImGui::SliderFloat("Direct clamp", &settings_.directClampValue, 0.1f, 1000.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+		ImGui::SliderFloat("Direct clamp",
+						   &settings_.directClampValue,
+						   0.1f,
+						   1000.0f,
+						   "%.2f",
+						   ImGuiSliderFlags_Logarithmic);
 		ImGui::EndDisabled();
 		ImGui::Checkbox("Firefly filter", &settings_.fireflyFilter);
 		ImGui::SetItemTooltip("RTXPT's firefly filter: the light a path finds is scaled down to at most the threshold "
@@ -1180,17 +1355,26 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 							  "every bounce, the more the wider and less likely the sample. Lights seen directly or in "
 							  "mirror-like surfaces are left alone. Biased darker");
 		ImGui::BeginDisabled(!settings_.fireflyFilter);
-		ImGui::SliderFloat("Firefly threshold", &settings_.fireflyFilterThreshold, 0.001f, 10.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+		ImGui::SliderFloat("Firefly threshold",
+						   &settings_.fireflyFilterThreshold,
+						   0.001f,
+						   10.0f,
+						   "%.3f",
+						   ImGuiSliderFlags_Logarithmic);
 		ImGui::SetItemTooltip("Higher clamps less. Better light sampling allows a higher threshold");
 		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 		ImGui::SliderFloat("Min reflection probability", &settings_.reflectionMinProbability, 0.0f, 0.95f, "%.2f");
-		ImGui::SetItemTooltip("Visible surfaces with a sharp reflection sample it at least this often, the other lobes "
-							  "less: small bright reflections (lights in a polished floor) show in more frames, and the "
-							  "diffuse lobe, which denoises better, gets the noise instead. Unbiased. 0 = off");
+		ImGui::SetItemTooltip(
+				"Visible surfaces with a sharp reflection sample it at least this often, the other lobes "
+				"less: small bright reflections (lights in a polished floor) show in more frames, and the "
+				"diffuse lobe, which denoises better, gets the noise instead. Unbiased. 0 = off");
 		ImGui::BeginDisabled(settings_.reflectionMinProbability <= 0.0f);
 		ImGui::SliderFloat("Max roughness##ReflectionMinProbability",
-						   &settings_.reflectionMinProbabilityMaxRoughness, 0.0f, 1.0f, "%.2f");
+						   &settings_.reflectionMinProbabilityMaxRoughness,
+						   0.0f,
+						   1.0f,
+						   "%.2f");
 		ImGui::SetItemTooltip("Reflections at most this rough (perceptual) get the minimum probability; rougher ones "
 							  "are found by light sampling well enough");
 		ImGui::EndDisabled();
@@ -1227,10 +1411,11 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		const bool partitionedSupported = renderContext->SupportsPartitionedTLAS();
 		ImGui::BeginDisabled(!partitionedSupported);
 		ImGui::Checkbox("Partitioned TLAS", &settings_.partitionedTlas);
-		ImGui::SetItemTooltip("The TLASes as partitioned TLASes: still instances in spatial partitions that keep their "
-							  "BVHs, moving ones in partitions of their own whose instances a GPU pass writes at each "
-							  "new pose, so animation rebuilds only those. Off: ordinary TLASes, rebuilt whole from the "
-							  "CPU at each new pose. Rebuilds every BLAS and TLAS when changed");
+		ImGui::SetItemTooltip(
+				"The TLASes as partitioned TLASes: still instances in spatial partitions that keep their "
+				"BVHs, moving ones in partitions of their own whose instances a GPU pass writes at each "
+				"new pose, so animation rebuilds only those. Off: ordinary TLASes, rebuilt whole from the "
+				"CPU at each new pose. Rebuilds every BLAS and TLAS when changed");
 		ImGui::EndDisabled();
 		if (!partitionedSupported)
 		{
@@ -1250,22 +1435,30 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 						 -1,
 						 8,
 						 settings_.opacityMicromap2StateBounce < 0 ? "never" : "%d");
-		ImGui::SetItemTooltip("Rays from path vertices at this bounce on (0 = camera rays) read the masks' micromaps "
-							  "in 2-state mode and skip their alpha test entirely. Blended surfaces keep theirs. Shadow "
-							  "rays always read every micromap in 2-state mode");
+		ImGui::SetItemTooltip(
+				"Rays from path vertices at this bounce on (0 = camera rays) read the masks' micromaps "
+				"in 2-state mode and skip their alpha test entirely. Blended surfaces keep theirs. Shadow "
+				"rays always read every micromap in 2-state mode");
 		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 		if (!micromaps)
 		{
-			ImGui::TextDisabled(renderContext->SupportsOpacityMicromaps() ? "The scene has no alpha-tested geometry"
-																		  : "Needs shader model 6.9 and raytracing tier 1.2");
+			ImGui::TextDisabled(renderContext->SupportsOpacityMicromaps()
+										? "The scene has no alpha-tested geometry"
+										: "Needs shader model 6.9 and raytracing tier 1.2");
 		}
 
-		ImGui::SliderInt("Opaque alpha after diffuse bounces", &settings_.opaqueAlphaDiffuseBounces, 0, 8,
+		ImGui::SliderInt("Opaque alpha after diffuse bounces",
+						 &settings_.opaqueAlphaDiffuseBounces,
+						 0,
+						 8,
 						 settings_.opaqueAlphaDiffuseBounces <= 0 ? "off" : "%d");
 		ImGui::SetItemTooltip("Rays leaving a path after this many diffuse bounces skip blended surfaces and treat "
 							  "alpha-tested ones as opaque, with no alpha test. Biased: cutouts may block light there");
-		ImGui::SliderInt("Reduced materials after diffuse bounces", &settings_.reducedMaterialDiffuseBounces, 0, 8,
+		ImGui::SliderInt("Reduced materials after diffuse bounces",
+						 &settings_.reducedMaterialDiffuseBounces,
+						 0,
+						 8,
 						 settings_.reducedMaterialDiffuseBounces <= 0 ? "off" : "%d");
 		ImGui::SetItemTooltip("Surfaces reached after this many diffuse bounces skip their normal maps and shade solid "
 							  "subsurface as plain diffuse instead of scattering light through the object");
@@ -1283,9 +1476,10 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SetItemTooltip("DLSS-RR guides mix an alpha-blended surface with what is behind it by its opacity, "
 							  "instead of showing whichever layer the camera ray took (noisy albedo on decals)");
 		ImGui::Checkbox("Patterned pane guides", &settings_.patternedPaneGuides);
-		ImGui::SetItemTooltip("Pixels seen through a thin transmissive surface tinted by a texture pattern give DLSS-RR "
-							  "that surface's depth, normal and motion vectors, with its tint as the albedo, instead of "
-							  "those of what is behind it, which then moves with the surface's motion vectors");
+		ImGui::SetItemTooltip(
+				"Pixels seen through a thin transmissive surface tinted by a texture pattern give DLSS-RR "
+				"that surface's depth, normal and motion vectors, with its tint as the albedo, instead of "
+				"those of what is behind it, which then moves with the surface's motion vectors");
 		ImGui::SliderInt("Glass reflection splits", &settings_.glassReflectionSplits, 0, 4);
 		ImGui::SetItemTooltip("Smooth glass in front of the camera, thin panes or solid, whose reflection is traced as "
 							  "well as what it lets through, instead of one or the other. 0 = off");
@@ -1322,7 +1516,9 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SliderFloat("Bounce cone spread", &settings_.rayConeBsdfSpread, 0.0f, 2.0f, "%.2f");
 		ImGui::SetItemTooltip("How much each BSDF sample widens the cone, 1 = the solid angle the sample stands for, "
 							  "0 = only the camera's pixel spread");
-		ImGui::SliderInt("Anisotropic segments", &settings_.anisotropicSegments, 0,
+		ImGui::SliderInt("Anisotropic segments",
+						 &settings_.anisotropicSegments,
+						 0,
 						 settings_.maxDiffuseBounces + settings_.maxSpecularBounces + 1);
 		ImGui::SetItemTooltip("Path segments whose hits filter textures anisotropically (16x), the rest trilinearly. "
 							  "0 = none, 1 = camera hits only");
@@ -1330,8 +1526,11 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 
 		ImGui::Checkbox("Auto exposure", &settings_.autoExposure);
 		ImGui::SetItemTooltip("Exposure from each frame's luminance histogram, adapting over time");
-		ImGui::SliderFloat(settings_.autoExposure ? "Exposure compensation" : "Exposure", &settings_.exposureEV, -10.0f,
-						   10.0f, "%.2f EV");
+		ImGui::SliderFloat(settings_.autoExposure ? "Exposure compensation" : "Exposure",
+						   &settings_.exposureEV,
+						   -10.0f,
+						   10.0f,
+						   "%.2f EV");
 		if (settings_.autoExposure)
 		{
 			ImGui::SliderFloat("Max auto exposure", &settings_.maxAutoExposureEV, -10.0f, 20.0f, "%.2f EV");
@@ -1410,7 +1609,12 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 
 		ImGui::Checkbox("Bloom", &settings_.bloom);
 		ImGui::BeginDisabled(!settings_.bloom);
-		ImGui::SliderFloat("Bloom strength", &settings_.bloomStrength, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+		ImGui::SliderFloat("Bloom strength",
+						   &settings_.bloomStrength,
+						   0.0f,
+						   1.0f,
+						   "%.3f",
+						   ImGuiSliderFlags_Logarithmic);
 		ImGui::SetItemTooltip("How much of the image the bloom replaces; it moves light around without adding any");
 		ImGui::SliderInt("Bloom levels", &settings_.bloomLevels, 1, kMaxBloomLevels);
 		ImGui::SetItemTooltip("Half-resolution levels averaged into the bloom, each twice as blurry as the last");
@@ -1429,12 +1633,19 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 				[](void *, int index) { return LensFlarePass::GetLensName(index); },
 				nullptr,
 				LensFlarePass::GetLensCount());
-		ImGui::SetItemTooltip("The lens the ghosts are traced through: its focal length, open f-number and (surface "
-							  "count). More surfaces give more ghosts; long lenses give small, tight ones. The f-number "
-							  "slider cannot open a lens past its own");
-		ImGui::SliderFloat("Flare min intensity", &flare.minIntensity, 0.001f, 100.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
-		ImGui::SetItemTooltip("A light flares only once its irradiance at the lens, exposed like the image, reaches this "
-							  "luminance; it fades in up to twice it. Occluded lights are dimmed first");
+		ImGui::SetItemTooltip(
+				"The lens the ghosts are traced through: its focal length, open f-number and (surface "
+				"count). More surfaces give more ghosts; long lenses give small, tight ones. The f-number "
+				"slider cannot open a lens past its own");
+		ImGui::SliderFloat("Flare min intensity",
+						   &flare.minIntensity,
+						   0.001f,
+						   100.0f,
+						   "%.3f",
+						   ImGuiSliderFlags_Logarithmic);
+		ImGui::SetItemTooltip(
+				"A light flares only once its irradiance at the lens, exposed like the image, reaches this "
+				"luminance; it fades in up to twice it. Occluded lights are dimmed first");
 		ImGui::SliderFloat("Flare compression", &flare.compression, 0.0f, 1.0f, "%.2f");
 		ImGui::SetItemTooltip("How a flare grows with its light's brightness past the minimum intensity: 1 = in "
 							  "proportion, 0.5 = as its square root, 0 = every flare as bright as one at the minimum");
@@ -1444,10 +1655,16 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SetItemTooltip("Closing the iris clips the ghosts smaller and spreads the starburst wider");
 		ImGui::SliderInt("Iris blades", &flare.apertureBlades, 0, 32);
 		ImGui::SetItemTooltip("The iris polygon the ghosts and the starburst take their shape from, below 3 = round");
-		ImGui::SliderFloat("Ghost intensity", &flare.ghostIntensity, 0.0f, 100.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+		ImGui::SliderFloat("Ghost intensity",
+						   &flare.ghostIntensity,
+						   0.0f,
+						   100.0f,
+						   "%.2f",
+						   ImGuiSliderFlags_Logarithmic);
 		ImGui::SetItemTooltip("1 = what the lens's coated surfaces reflect");
 		ImGui::SliderFloat("Ghost size", &flare.ghostSize, 0.05f, 1.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
-		ImGui::SetItemTooltip("Each ghost's size about its centre, 1 = what the lens gives; smaller ghosts are brighter");
+		ImGui::SetItemTooltip(
+				"Each ghost's size about its centre, 1 = what the lens gives; smaller ghosts are brighter");
 		ImGui::SliderFloat("Ghost softness", &flare.ghostSoftness, 0.0f, 0.5f, "%.3f");
 		ImGui::SetItemTooltip("How far inside its edge each ghost fades, as a share of the iris; 0 = sharp outlines");
 		ImGui::SliderInt("Ghost blur passes", &flare.ghostBlurPasses, 0, 6);
@@ -1458,10 +1675,16 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SetItemTooltip("How far apart the blur's taps are, in half texels of each pass; larger is wider but can "
 							  "show a grid pattern past about 2");
 		ImGui::EndDisabled();
-		ImGui::SliderFloat("Starburst intensity", &flare.starburstIntensity, 0.0f, 4.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+		ImGui::SliderFloat("Starburst intensity",
+						   &flare.starburstIntensity,
+						   0.0f,
+						   4.0f,
+						   "%.3f",
+						   ImGuiSliderFlags_Logarithmic);
 		ImGui::SetItemTooltip("Share of the light's irradiance spread into the starburst");
 		ImGui::SliderFloat("Starburst size", &flare.starburstSize, 0.05f, 2.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
-		ImGui::SetItemTooltip("Half the starburst's side over half the screen's height, at f/8; it scales with the f-number");
+		ImGui::SetItemTooltip(
+				"Half the starburst's side over half the screen's height, at f/8; it scales with the f-number");
 		ImGui::EndDisabled();
 
 		ImGui::Checkbox("Film grain", &settings_.filmGrain);
@@ -1472,7 +1695,8 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SliderFloat("Grain colour", &settings_.filmGrainColour, 0.0f, 1.0f, "%.2f");
 		ImGui::SetItemTooltip("0 = monochrome (luminance) grain, 1 = independent grain per colour channel");
 		ImGui::SliderFloat("Grain mid-tone bias", &settings_.filmGrainResponse, 0.0f, 4.0f, "%.2f");
-		ImGui::SetItemTooltip("How strongly the grain fades out towards black and white, 0 = the same grain everywhere");
+		ImGui::SetItemTooltip(
+				"How strongly the grain fades out towards black and white, 0 = the same grain everywhere");
 		ImGui::SliderFloat("Grain frame rate", &settings_.filmGrainFps, 0.0f, 60.0f, "%.0f fps");
 		ImGui::SetItemTooltip("How often the grain pattern changes, 0 = static");
 		ImGui::EndDisabled();
@@ -1502,7 +1726,10 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SliderInt("Evict after", &streaming.evictFrames, 1, 600, "%d frames");
 		ImGui::SetItemTooltip("A texture the feedback has not seen for this long drops back to its lowest mips");
 		ImGui::SeparatorText("Debug");
-		ImGui::SliderInt("Loads per frame", &streaming.maxLoadsPerFrame, 0, 32,
+		ImGui::SliderInt("Loads per frame",
+						 &streaming.maxLoadsPerFrame,
+						 0,
+						 32,
 						 streaming.maxLoadsPerFrame == 0 ? "Unlimited" : "%d");
 		ImGui::SliderInt("Frames between loads", &streaming.framesBetweenLoads, 0, 120);
 		ImGui::Checkbox("One mip per load", &streaming.oneMipPerLoad);

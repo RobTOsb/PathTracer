@@ -3,6 +3,7 @@
 #include "Morphing.h"
 #include "Skinning.h"
 
+#include "CpuProfiler.h"
 #include "Instance.h" // GLTFScene's: Scene::ComposeTRS, Scene::ComposeAffine
 
 #include <algorithm>
@@ -68,6 +69,8 @@ namespace Animation
 		}
 
 		constexpr size_t kNodesPerTask = 16384;
+		// Sampling a channel costs a key search, more than composing a node.
+		constexpr size_t kChannelsPerTask = 2048;
 	} // namespace
 
 	void AnimationSystem::Reset(const AnimationData &data)
@@ -98,14 +101,23 @@ namespace Animation
 			skinnedInstance[primitive.instance] = 1;
 		}
 		placesSkinnedInstance_.assign(data_.nodes.size(), 0);
-		placingNodes_.clear();
 		for (size_t i = 0; i < data_.nodes.size(); ++i)
 		{
 			const uint32_t instance = data_.nodes[i].instance;
 			placesSkinnedInstance_[i] = instance < skinnedInstance.size() && skinnedInstance[instance];
 			if (instance != kNone && !placesSkinnedInstance_[i])
 			{
-				placingNodes_.push_back(static_cast<uint32_t>(i));
+				pose_.instances.push_back({ instance, static_cast<uint32_t>(i) });
+			}
+		}
+		// A skinned mesh ignores its node's transform: its vertices are in the anchor's space, so the anchor places it.
+		uint32_t placed = kNone;
+		for (const SkinnedPrimitive &primitive: data_.skinnedPrimitives)
+		{
+			if (primitive.skin != kNone && primitive.instance != placed)
+			{
+				pose_.instances.push_back({ primitive.instance, data_.skins[primitive.skin].anchor });
+				placed = primitive.instance;
 			}
 		}
 
@@ -164,11 +176,21 @@ namespace Animation
 	{
 		const auto start = std::chrono::steady_clock::now();
 		pose_.seconds = duration_ > 0.0f ? seconds - std::floor(seconds / duration_) * duration_ : 0.0f;
-		PoseNodes(pose_.seconds);
+		{
+			CPU_SCOPE("Pose nodes");
+			PoseNodes(pose_.seconds);
+		}
 		PoseMorphWeights(pose_.seconds);
-		PlaceInstances();
 		const auto skinStart = std::chrono::steady_clock::now();
-		SkinMeshes();
+		if (!data_.skinnedPrimitives.empty())
+		{
+			CPU_SCOPE("Skinning");
+			SkinMeshes();
+		}
+		else
+		{
+			pose_.skinnedVertices.clear();
+		}
 		skinningMs_ = MillisecondsSince(skinStart);
 		evaluateMs_ = MillisecondsSince(start);
 		return pose_;
@@ -176,39 +198,47 @@ namespace Animation
 
 	void AnimationSystem::PoseNodes(float time)
 	{
-		// Only the animated nodes' parts are read, and each channel replaces only some of them.
-		for (uint32_t i: animatedNodes_)
-		{
-			const Node &node = data_.nodes[i];
-			LocalPose &pose = localPoses_[i];
-			std::copy(std::begin(node.translation), std::end(node.translation), pose.translation);
-			std::copy(std::begin(node.rotation), std::end(node.rotation), pose.rotation);
-			std::copy(std::begin(node.scale), std::end(node.scale), pose.scale);
-			pose.animated = false;
-		}
-		for (const Channel &channel: data_.channels)
-		{
-			if (channel.path == Scene::AnimationPath::Weights)
-			{
-				continue;
-			}
-			LocalPose &pose = localPoses_[channel.node];
-			float *target = channel.path == Scene::AnimationPath::Translation ? pose.translation
-							: channel.path == Scene::AnimationPath::Rotation  ? pose.rotation
-																			  : pose.scale;
-			float value[4];
-			const uint32_t components = Scene::AnimationPathComponents(channel.path);
-			Scene::SampleAnimation(channel.path,
-								   channel.interpolation,
-								   data_.times.data() + channel.firstTime,
-								   data_.values.data() + channel.firstValue,
-								   channel.keyCount,
-								   components,
-								   time,
-								   value);
-			std::copy(value, value + components, target);
-			pose.animated = true;
-		}
+		// Only the animated nodes' parts are read, and each channel replaces only some of them. In parallel: a node's
+		// channels write different parts of its pose (glTF allows one channel per node and path).
+		ParallelRanges(animatedNodes_.size(),
+					   kNodesPerTask,
+					   [&](size_t begin, size_t end)
+					   {
+						   for (size_t k = begin; k < end; ++k)
+						   {
+							   const uint32_t i = animatedNodes_[k];
+							   const Node &node = data_.nodes[i];
+							   LocalPose &pose = localPoses_[i];
+							   std::copy(std::begin(node.translation), std::end(node.translation), pose.translation);
+							   std::copy(std::begin(node.rotation), std::end(node.rotation), pose.rotation);
+							   std::copy(std::begin(node.scale), std::end(node.scale), pose.scale);
+						   }
+					   });
+		ParallelRanges(data_.channels.size(),
+					   kChannelsPerTask,
+					   [&](size_t begin, size_t end)
+					   {
+						   for (size_t c = begin; c < end; ++c)
+						   {
+							   const Channel &channel = data_.channels[c];
+							   if (channel.path == Scene::AnimationPath::Weights)
+							   {
+								   continue;
+							   }
+							   LocalPose &pose = localPoses_[channel.node];
+							   float *target = channel.path == Scene::AnimationPath::Translation ? pose.translation
+											   : channel.path == Scene::AnimationPath::Rotation  ? pose.rotation
+																								 : pose.scale;
+							   Scene::SampleAnimation(channel.path,
+													  channel.interpolation,
+													  data_.times.data() + channel.firstTime,
+													  data_.values.data() + channel.firstValue,
+													  channel.keyCount,
+													  Scene::AnimationPathComponents(channel.path),
+													  time,
+													  target);
+						   }
+					   });
 
 		// Depth by depth, so that the parents' world matrices are ready for their children.
 		pose_.nodeWorlds.resize(data_.nodes.size());
@@ -265,39 +295,8 @@ namespace Animation
 		}
 	}
 
-	void AnimationSystem::PlaceInstances()
-	{
-		pose_.instances.resize(placingNodes_.size());
-		ParallelRanges(placingNodes_.size(),
-					   kNodesPerTask,
-					   [&](size_t begin, size_t end)
-					   {
-						   for (size_t k = begin; k < end; ++k)
-						   {
-							   const uint32_t i = placingNodes_[k];
-							   pose_.instances[k] = { data_.nodes[i].instance, pose_.nodeWorlds[i] };
-						   }
-					   });
-		// A skinned mesh ignores its node's transform: its vertices are in the anchor's space, so the anchor places it.
-		uint32_t placed = kNone;
-		for (const SkinnedPrimitive &primitive: data_.skinnedPrimitives)
-		{
-			if (primitive.skin != kNone && primitive.instance != placed)
-			{
-				pose_.instances.push_back({ primitive.instance, pose_.nodeWorlds[data_.skins[primitive.skin].anchor] });
-				placed = primitive.instance;
-			}
-		}
-	}
-
 	void AnimationSystem::SkinMeshes()
 	{
-		if (data_.skinnedPrimitives.empty())
-		{
-			pose_.skinnedVertices.clear();
-			return;
-		}
-
 		// v_anchor = v_bind * inverseBind * jointWorld * anchorWorld^-1, the three composed once per joint.
 		for (const Skin &skin: data_.skins)
 		{

@@ -1,13 +1,14 @@
 #pragma once
 
-#include "RenderPass.h"
+#include "RenderContext.h"
 
 class Camera;
+class FrameGraph;
 class RenderGPUScene;
 class TextureStreamer;
 struct RenderSettings;
 
-class TextureFeedbackPass final : public RenderPass
+class TextureFeedbackPass
 {
 public:
 	TextureFeedbackPass(RenderContext *renderContext,
@@ -16,7 +17,7 @@ public:
 						const Camera &camera,
 						const RenderSettings &settings);
 
-	void AddPasses(FrameGraph &frame) override;
+	void AddPasses(FrameGraph &frame);
 
 private:
 	const RenderGPUScene &scene_;

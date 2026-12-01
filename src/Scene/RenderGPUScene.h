@@ -195,7 +195,7 @@ public:
 	// the float3x4 that ObjectToWorld3x4() gives, for the motion vectors of moving geometry.
 	ResourceHandle GetPreviousTransformBuffer() const
 	{
-		return previousTransforms_.empty() ? InvalidResourceHandle : previousTransforms_[previousTransformFrame_];
+		return previousTransforms_;
 	}
 
 	// Swarms of moving, flashing point lights (AnimateLightSwarms in LightSwarms.slang) after the scene's lights in the
@@ -620,6 +620,9 @@ private:
 	// The partitioned TLASes' part of AddAccelerationStructurePasses: the moving instances' writes for a new pose,
 	// then the in-place builds of the set.
 	void AddPartitionedTLASPasses(FrameGraph &frame, bool rebuild, bool rebuildSkins, bool skinned);
+	// The dynamic instances' pose to the GPU: last frame's into the previous transforms, then this frame's, if new, from
+	// its upload into dynamicTransforms_.
+	void AddPoseUploadPasses(FrameGraph &frame);
 
 	struct SceneCamera
 	{
@@ -724,7 +727,8 @@ private:
 		ResourceHandle transforms =
 				InvalidResourceHandle; // DynamicLightTransform per dynamic instance, when they moved
 		ResourceHandle punctualLights = InvalidResourceHandle; // GpuLight, written whole every frame
-		ResourceHandle emissionScales = InvalidResourceHandle; // written whole every frame
+		ResourceHandle emissionScales = InvalidResourceHandle; // written whole when they change
+		uint64_t emissionScalesGeneration = 0; // the emissionScalesGeneration_ it holds, 0 for none
 		// The skinned lights' object-space triangles (dynamicObjectLights_ from skinnedLightStart_), with transforms
 		ResourceHandle skinnedLights = InvalidResourceHandle;
 		size_t skinnedLightCapacity = 0;
@@ -757,8 +761,10 @@ private:
 	float3 swarmRegionSize_ = {};
 	float swarmRadius_ = 0.0f;
 	LightTreeOptions lightTreeOptions_;
-	// The emission scales the static BLASes were last refit with.
-	std::vector<float> refitEmissionScales_;
+	// The emissionScalesGeneration_ the static BLASes were last refit with, 0 for none.
+	uint64_t refitEmissionGeneration_ = 0;
+	// UpdateLights' staging for the dynamic lights' transforms, kept from frame to frame.
+	std::vector<DynamicLightTransform> lightTransformStaging_;
 	// The light buffer's ranges as the two-level hierarchy's BLASes: one per run of a triangle emitter's lights, one per
 	// punctual light, one per swarm.
 	std::vector<LightBlasDesc> MakeLightBlases() const;
@@ -785,6 +791,7 @@ private:
 	// after the emissive instances', at 1.
 	std::vector<uint32_t> emissiveInstances_;
 	std::vector<float> emissionScales_;
+	uint64_t emissionScalesGeneration_ = 1; // counts the changes to emissionScales_
 	std::vector<uint32_t> lightEmitters_; // per light, its emission scale slot
 	// Gives the punctual lights their emission scale slots after the emissive instances' ones. Call after
 	// PartitionDynamicLights, before UploadEmitters.
@@ -845,16 +852,11 @@ private:
 	std::vector<uint32_t> dynamicInstances_; // into instances
 	std::vector<uint32_t> dynamicOfInstance_; // per scene instance, into dynamicInstances_ or UINT32_MAX
 	std::vector<uint8_t> dynamicRestMirrored_; // the rest transform mirrors, so CollectEmitters swapped corners
-	// Per dynamic instance, its world transform when UpdateAccelerationStructures last ran, in the BLAS transform
-	// layout, and the pose generation (dynamicPoseGeneration_) it is of, UINT64_MAX when unknown.
-	std::vector<std::array<float, 12>> dynamicLastFrameTransforms_;
-	uint64_t lastFrameTransformsPose_ = UINT64_MAX;
 	std::vector<GpuLight> dynamicObjectLights_; // per dynamic light, its triangle in object space
 	std::vector<uint32_t> dynamicLightInstance_; // per dynamic light, into dynamicInstances_
 	// The dynamic instances with lights, ascending: the rows of the light transforms UpdateLights uploads, which
 	// Scene_DynamicLightInstances indexes per dynamic light.
 	std::vector<uint32_t> dynamicLitInstances_;
-	std::vector<float> previousTransformRun_; // AddAccelerationStructurePasses' staging for one run of rows
 	// The dynamic lights from skinnedLightStart_ on are triangles of skinned meshes. The anchor transform alone does
 	// not place them, so ApplyAnimationPose rewrites their object-space corners from the skinned vertices.
 	uint32_t skinnedLightStart_ = 0;
@@ -903,12 +905,20 @@ private:
 	std::vector<TLASInstance> omm2StateTlasInstances_;
 	uint32_t tlasInstancesGeneration_ = 0; // the pose the TLAS instances above hold
 	std::vector<uint32_t> dynamicTlasInstances_; // into tlasRefs_, those of the dynamic instances
-	// GetPreviousTransformBuffer's, one per frame in flight. Only the dynamic instances' rows change.
-	std::vector<ResourceHandle> previousTransforms_;
-	// Per frame in flight, the pose generation its previous transforms are of (UINT64_MAX: unknown), so that an
-	// unchanged pose is not uploaded again; per dynamic TLAS instance, its dynamic instance.
-	std::vector<uint64_t> previousTransformsPose_;
-	std::vector<uint32_t> previousTransformSources_;
+	// GetPreviousTransformBuffer's, in video memory: CopyPreviousTransforms (SceneTransforms.slang) writes the dynamic
+	// instances' rows, the others never change.
+	ResourceHandle previousTransforms_ = InvalidResourceHandle;
+	// With dynamic TLAS instances: per dynamic TLAS instance, its TLAS instance and its dynamic instance (uint2); and
+	// the GPU's copy of the pose, per dynamic instance its transform in the BLAS layout, copied from this frame's
+	// upload (poseUploads_, one per frame in flight) when the pose is new. The partitioned TLAS writes read it too.
+	ResourceHandle previousTransformMap_ = InvalidResourceHandle;
+	ResourceHandle dynamicTransforms_ = InvalidResourceHandle;
+	std::vector<ResourceHandle> poseUploads_;
+	std::vector<float> poseStaging_;
+	// The pose generations (dynamicPoseGeneration_) dynamicTransforms_ and the previous transforms hold.
+	uint64_t gpuTransformsPose_ = 0;
+	uint64_t previousTransformsPose_ = 0;
+	PipelineHandle previousTransformsPipeline_ = InvalidPipelineHandle;
 	uint32_t previousTransformFrame_ = 0;
 
 	struct FrameTLASes
@@ -928,7 +938,7 @@ private:
 	// the moving TLAS instances (dynamic, or of a skinned BLAS) are written again whenever a set is built for a new
 	// pose, from writes made at load in ptlasWrites_: per distinct region (kind of TLAS with writes of its own) one
 	// write per mover, PartitionedTLASWriteStride bytes each. WritePartitionedTLASTransforms (PartitionedTLAS.slang)
-	// rewrites their transforms from this frame's upload of the dynamic instances' transforms.
+	// rewrites their transforms from the GPU's copy of the pose (dynamicTransforms_).
 	bool usePartitionedTlas_ = true;
 	bool partitionedTlas_ = false;
 	uint32_t ptlasMoverCount_ = 0;
@@ -937,8 +947,6 @@ private:
 	uint32_t ptlasRegionOfKind_[3] = {}; // per TLAS kind (plain, micromap, 2-state), its region of ptlasWrites_
 	ResourceHandle ptlasWrites_ = InvalidResourceHandle;
 	ResourceHandle ptlasMovers_ = InvalidResourceHandle; // StructuredBuffer<uint>, per mover, its dynamic instance
-	std::vector<ResourceHandle> ptlasTransformUploads_; // per frame in flight, the dynamic instances' transforms
-	std::vector<float> ptlasTransformStaging_;
 	PipelineHandle ptlasWritesPipeline_ = InvalidPipelineHandle;
 	bool hasBlendedInstances_ = false; // some TLAS instance is INSTANCE_MASK_BLENDED
 	bool hasPatternedPanes_ = false; // some material is a pass-through surface with TRANSMISSION_TEXTURED_TINT

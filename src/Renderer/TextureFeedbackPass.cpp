@@ -75,8 +75,10 @@ void TextureFeedbackPass::AddPasses(FrameGraph &frame)
 		frame.UseBuffer(trace, scene_.GetVertexBuffer(), "Scene_Vertices", rg::Access::ComputeShaderRead);
 	}
 	FrameGraph::Use(trace, feedback, rg::Access::ComputeShaderReadWrite);
-	const uint32_t groupsX = (width + TEXTURE_FEEDBACK_STRIDE * kGroupSize - 1) / (TEXTURE_FEEDBACK_STRIDE * kGroupSize);
-	const uint32_t groupsY = (height + TEXTURE_FEEDBACK_STRIDE * kGroupSize - 1) / (TEXTURE_FEEDBACK_STRIDE * kGroupSize);
+	const uint32_t groupsX =
+			(width + TEXTURE_FEEDBACK_STRIDE * kGroupSize - 1) / (TEXTURE_FEEDBACK_STRIDE * kGroupSize);
+	const uint32_t groupsY =
+			(height + TEXTURE_FEEDBACK_STRIDE * kGroupSize - 1) / (TEXTURE_FEEDBACK_STRIDE * kGroupSize);
 	trace.Executes(
 			[this, constants, groupsX, groupsY](rg::PassContext &ctx)
 			{

@@ -31,16 +31,14 @@ DLSSPass::DLSSPass(RenderContext *renderContext,
 
 DLSSPass::~DLSSPass() = default;
 
-void DLSSPass::AddPasses(FrameGraph &frame)
+rg::ResourceId DLSSPass::AddPasses(FrameGraph &frame, rg::ResourceId radiance)
 {
 	// DLSS reads its inputs from compute shaders and writes the output as a UAV; Streamline is told they are in those
 	// states, so it transitions nothing and leaves them as they were.
 	// The reflections' motion comes as motion vectors, never as a hit distance for RR to derive it from.
 	// Streamline is handed the resources themselves, so it reads the frame's transients wherever the graph placed them.
 	const PathTracerGuides guides = pathTracer_.GetGuides();
-	const rg::ResourceId radiance = pathTracer_.GetOutput();
-	output_ = frame.graph.CreateTexture(outputDesc_, ResourceViewType::UnorderedAccess);
-	const rg::ResourceId output = output_;
+	const rg::ResourceId output = frame.graph.CreateTexture(outputDesc_, ResourceViewType::UnorderedAccess);
 	rg::Pass pass = rg::Pass::Compute("DLSS-RR");
 	for (rg::ResourceId input: { radiance,
 								 guides.diffuseAlbedo,
@@ -136,4 +134,5 @@ void DLSSPass::AddPasses(FrameGraph &frame)
 					reportedFailure_ = true;
 				}
 			})));
+	return output;
 }

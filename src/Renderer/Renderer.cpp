@@ -1,0 +1,121 @@
+#include "Renderer.h"
+
+#include "FrameGenerationPass.h"
+#include "Streamline.h"
+
+#include "fmtlog.h"
+
+#include <memory>
+
+namespace
+{
+	// The reference renders at the window's resolution without DLSS, leaving the DLSS mode for when it ends. Returns
+	// whether DLSS-RR is on.
+	bool ChooseRenderResolution(RenderContext *renderContext, Streamline &streamline, RenderSettings &settings)
+	{
+		const bool reference = settings.renderMode == RenderMode::Reference;
+		uint32_t renderWidth = 0;
+		uint32_t renderHeight = 0;
+		const bool rayReconstruction = !reference && settings.dlssMode != DLSSMode::Off &&
+									   streamline.IsRayReconstructionSupported() &&
+									   streamline.GetOptimalRenderSize(settings.dlssMode,
+																	   renderContext->GetWindowWidth(),
+																	   renderContext->GetWindowHeight(),
+																	   renderWidth,
+																	   renderHeight);
+		if (rayReconstruction)
+		{
+			renderContext->SetRenderResolution(renderWidth, renderHeight);
+		}
+		else
+		{
+			if (!reference)
+			{
+				settings.dlssMode = DLSSMode::Off;
+			}
+			renderContext->SetRenderResolution(0, 0);
+		}
+		logi("Render resolution {}x{}, output {}x{}, {}",
+			 renderContext->GetRenderWidth(),
+			 renderContext->GetRenderHeight(),
+			 renderContext->GetWindowWidth(),
+			 renderContext->GetWindowHeight(),
+			 reference			 ? "reference"
+			 : rayReconstruction ? "DLSS-RR on"
+								 : "DLSS-RR off");
+		return rayReconstruction;
+	}
+} // namespace
+
+Renderer::Renderer(RenderContext *renderContext,
+				   Streamline &streamline,
+				   const RenderGPUScene &scene,
+				   const Camera &camera,
+				   RenderSettings &settings,
+				   const rg::RenderGraph &graph) :
+	rayReconstruction_(ChooseRenderResolution(renderContext, streamline, settings)), renderMode_(settings.renderMode),
+	dlssMode_(settings.dlssMode), rrPreset_(settings.rrPreset),
+	frameGeneration_(rayReconstruction_ && streamline.IsFrameGenerationSupported()),
+	atmosphere_(renderContext, scene, camera, settings),
+	photons_(renderMode_ == RenderMode::Reference ? nullptr
+												  : std::make_unique<CausticPhotons>(renderContext, scene, settings)),
+	pathTracer_(renderContext,
+				scene,
+				camera,
+				settings,
+				atmosphere_,
+				photons_.get(),
+				rayReconstruction_,
+				renderMode_ == RenderMode::Reference),
+	autoExposure_(renderContext, settings), bloom_(renderContext, autoExposure_.GetExposure(), camera, settings),
+	lensFlare_(renderContext, scene, autoExposure_.GetExposure(), camera, settings),
+	tonemap_(renderContext, autoExposure_.GetExposure(), settings),
+	// The UI draws through frame generation while it is on.
+	ui_(settings,
+		camera,
+		streamline,
+		frameGeneration_ ? std::make_unique<FrameGenerationPass>(renderContext, streamline, pathTracer_) : nullptr,
+		scene,
+		pathTracer_,
+		graph)
+{
+	if (rayReconstruction_)
+	{
+		dlss_.emplace(renderContext, streamline, pathTracer_, camera, settings);
+		guideView_.emplace(renderContext, pathTracer_, settings);
+	}
+	// The firefly filter's threshold follows the exposure of the frame before last.
+	pathTracer_.SetExposureBuffers(autoExposure_.GetTracingExposure(0), autoExposure_.GetTracingExposure(1));
+	// The path tracer measures the flare's lights after the paths.
+	pathTracer_.SetFlareVisibility(lensFlare_.GetVisibility());
+}
+
+bool Renderer::IsBuiltFor(const RenderSettings &settings) const
+{
+	return settings.renderMode == renderMode_ && settings.dlssMode == dlssMode_ && settings.rrPreset == rrPreset_;
+}
+
+void Renderer::AddSkyPasses(FrameGraph &frame)
+{
+	atmosphere_.AddPasses(frame);
+}
+
+void Renderer::AddPasses(FrameGraph &frame)
+{
+	// DLSS-RR's output when it is on, the path tracer's radiance otherwise.
+	rg::ResourceId hdr = pathTracer_.AddPasses(frame);
+	if (dlss_)
+	{
+		hdr = dlss_->AddPasses(frame, hdr);
+	}
+	autoExposure_.AddPasses(frame, hdr);
+	// The lens flare adds onto bloom's output, which is what tone mapping reads.
+	const rg::ResourceId bloomed = bloom_.AddPasses(frame, hdr);
+	lensFlare_.AddPasses(frame, bloomed);
+	tonemap_.AddPasses(frame, bloomed);
+	if (guideView_)
+	{
+		guideView_->AddPasses(frame);
+	}
+	ui_.AddPasses(frame);
+}

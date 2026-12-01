@@ -20,14 +20,13 @@ namespace
 	{
 		return (size + kGroupSize - 1) / kGroupSize;
 	}
-}
+} // namespace
 
 BloomPass::BloomPass(RenderContext *renderContext,
-					 HdrSource hdrInput,
 					 ResourceHandle exposure,
 					 const Camera &camera,
 					 const RenderSettings &settings) :
-	renderContext_(renderContext), hdrInput_(std::move(hdrInput)), exposure_(exposure), camera_(camera), settings_(settings)
+	renderContext_(renderContext), exposure_(exposure), camera_(camera), settings_(settings)
 {
 	downsamplePipeline_ = CreatePipeline("Downsample");
 	upsamplePipeline_ = CreatePipeline("Upsample");
@@ -49,13 +48,12 @@ BloomPass::BloomPass(RenderContext *renderContext,
 	}
 }
 
-BloomPass::~BloomPass()
-{
-}
+BloomPass::~BloomPass() {}
 
 PipelineHandle BloomPass::CreatePipeline(const char *entryPoint) const
 {
-	const PipelineHandle pipeline = renderContext_->CreateComputePipeline(PATHTRACER_SHADER_DIR "Bloom.slang", entryPoint);
+	const PipelineHandle pipeline =
+			renderContext_->CreateComputePipeline(PATHTRACER_SHADER_DIR "Bloom.slang", entryPoint);
 	if (pipeline == InvalidPipelineHandle)
 	{
 		throw std::runtime_error(std::string("Failed to create the bloom pipeline ") + entryPoint +
@@ -92,11 +90,10 @@ void BloomPass::SetSunMask(BloomConstants &constants) const
 	constants.sunMaskOneMinusCos = 2.0f * sinf(halfRadius) * sinf(halfRadius);
 }
 
-void BloomPass::AddPasses(FrameGraph &frame)
+rg::ResourceId BloomPass::AddPasses(FrameGraph &frame, rg::ResourceId input)
 {
 	const int levelCount = settings_.bloom ? std::clamp(settings_.bloomLevels, 1, levelCount_) : 0;
 
-	const rg::ResourceId input = hdrInput_();
 	const rg::ResourceId exposure = frame.ImportBuffer(exposure_, "AutoExposure_Exposure");
 	TextureDesc desc = {};
 	desc.format = Format::R16G16B16A16_FLOAT;
@@ -111,7 +108,7 @@ void BloomPass::AddPasses(FrameGraph &frame)
 	desc.width = width_;
 	desc.height = height_;
 	desc.debugName = "Bloom_Output";
-	output_ = frame.graph.CreateTexture(desc);
+	const rg::ResourceId output = frame.graph.CreateTexture(desc);
 
 	// The graph binds a transient's SRV or UAV as each pass uses it, the input's too.
 	auto dispatch = [](rg::PassContext &ctx, const BloomConstants &constants)
@@ -142,18 +139,18 @@ void BloomPass::AddPasses(FrameGraph &frame)
 		const rg::ResourceId source = i == 0 ? input : levels[i - 1];
 		const rg::ResourceId target = levels[i];
 		frame.AddPass(rg::Pass::Compute("Bloom/Down " + std::to_string(i))
-									.Reads(source)
-									.Use(exposure, rg::Access::ComputeShaderReadWrite)
-									.Writes(target)
-									.Executes(
-											[this, dispatch, constants, i, source, target, exposure](rg::PassContext &ctx)
-											{
-												ctx.rc.SetComputePipeline(downsamplePipeline_);
-												ctx.rc.SetComputeSRVByName("g_Input", ctx.Get(source));
-												ctx.rc.SetComputeUAVByName("g_Output", ctx.Get(target));
-												ctx.rc.SetComputeUAVByName("g_Exposure", ctx.Get(exposure));
-												dispatch(ctx, constants);
-											}));
+							  .Reads(source)
+							  .Use(exposure, rg::Access::ComputeShaderReadWrite)
+							  .Writes(target)
+							  .Executes(
+									  [this, dispatch, constants, i, source, target, exposure](rg::PassContext &ctx)
+									  {
+										  ctx.rc.SetComputePipeline(downsamplePipeline_);
+										  ctx.rc.SetComputeSRVByName("g_Input", ctx.Get(source));
+										  ctx.rc.SetComputeUAVByName("g_Output", ctx.Get(target));
+										  ctx.rc.SetComputeUAVByName("g_Exposure", ctx.Get(exposure));
+										  dispatch(ctx, constants);
+									  }));
 	}
 
 	// Back up, each level adding the sum of the ones below it.
@@ -171,16 +168,16 @@ void BloomPass::AddPasses(FrameGraph &frame)
 		const rg::ResourceId source = levels[i];
 		const rg::ResourceId target = levels[i - 1];
 		frame.AddPass(rg::Pass::Compute("Bloom/Up " + std::to_string(i - 1))
-									.Reads(source)
-									.Use(target, rg::Access::ComputeShaderReadWrite)
-									.Executes(
-											[this, dispatch, constants, source, target](rg::PassContext &ctx)
-											{
-												ctx.rc.SetComputePipeline(upsamplePipeline_);
-												ctx.rc.SetComputeSRVByName("g_Input", ctx.Get(source));
-												ctx.rc.SetComputeUAVByName("g_Output", ctx.Get(target));
-												dispatch(ctx, constants);
-											}));
+							  .Reads(source)
+							  .Use(target, rg::Access::ComputeShaderReadWrite)
+							  .Executes(
+									  [this, dispatch, constants, source, target](rg::PassContext &ctx)
+									  {
+										  ctx.rc.SetComputePipeline(upsamplePipeline_);
+										  ctx.rc.SetComputeSRVByName("g_Input", ctx.Get(source));
+										  ctx.rc.SetComputeUAVByName("g_Output", ctx.Get(target));
+										  dispatch(ctx, constants);
+									  }));
 	}
 
 	BloomConstants constants = {};
@@ -194,7 +191,6 @@ void BloomPass::AddPasses(FrameGraph &frame)
 	// With bloom off nothing has written a level, and the strength of 0 leaves the image as it is, so the image
 	// stands in for the bloom it would have blended in.
 	const rg::ResourceId bloom = levelCount > 0 ? levels[0] : rg::ResourceId{};
-	const rg::ResourceId output = output_;
 	rg::Pass composite = rg::Pass::Compute("Bloom/Composite");
 	composite.Reads(input);
 	if (bloom.IsValid())
@@ -210,4 +206,5 @@ void BloomPass::AddPasses(FrameGraph &frame)
 				ctx.rc.SetComputeUAVByName("g_Output", ctx.Get(output));
 				dispatch(ctx, constants);
 			})));
+	return output;
 }
