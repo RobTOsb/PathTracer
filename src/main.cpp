@@ -508,7 +508,14 @@ int Run(const char *scenePath)
 			CPU_SCOPE("UI");
 			renderer->BuildUI(renderContext.get());
 		}
-		if (!renderer->IsBuiltFor(settings))
+		// Another DLSS mode or preset keeps the passes and their compiled pipelines; turning DLSS-RR on or off, another
+		// render mode, or a mode without a render size rebuilds them.
+		bool rebuild = !renderer->IsBuiltFor(settings);
+		if (!rebuild)
+		{
+			rebuild = !renderer->ApplyRayReconstructionSettings(renderContext.get(), streamline, settings);
+		}
+		if (rebuild)
 		{
 			CPU_SCOPE("Rebuild renderer");
 			// The old passes go before the new ones are made, so DLSS-RR's feature is freed before it is made again.

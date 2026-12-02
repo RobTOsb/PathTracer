@@ -17,7 +17,13 @@ public:
 
 	void AddPasses(FrameGraph &frame);
 
+	// Follows the path tracer to a new render resolution, dropping the history. Call with the GPU idle.
+	void OnRenderResolutionChanged();
+
 private:
+	void CreateHistory();
+	void DestroyHistory();
+
 	RenderContext *renderContext_ = nullptr;
 	const PathTracerPass &pathTracer_;
 	const RenderSettings &settings_;
@@ -26,6 +32,8 @@ private:
 	ResourceHandle history_[2] = { InvalidResourceHandle, InvalidResourceHandle }; // RGBA16F, alternate frames
 	Format outputFormat_ = Format::Unknown; // the back buffer's
 	uint historyIndex_ = 0; // the one written this frame
+	uint historyWidth_ = 0; // the render resolution history_ was made at
+	uint historyHeight_ = 0;
 	uint width_ = 0;
 	uint height_ = 0;
 

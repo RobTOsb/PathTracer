@@ -202,7 +202,7 @@ enum class RenderMode
 // mirrors, and splatted onto the diffuse surfaces the camera sees directly (PhotonMap.slang).
 struct PhotonSettings
 {
-	bool enabled = true;
+	bool enabled = false;
 	int photonsPerFrame = 524288;
 	// A photon's footprint is this many times the spacing to its neighbours on its branch across (two standard
 	// deviations of its Gaussian): higher is smoother and blurrier.

@@ -23,6 +23,16 @@ public:
 	// transient the window's size.
 	rg::ResourceId AddPasses(FrameGraph &frame, rg::ResourceId radiance);
 
+	// Another mode or preset, once the path tracer is at the mode's render resolution and DLSS-RR's feature is freed.
+	// Starts without history.
+	void SetModeAndPreset(DLSSMode mode, DLSSRayReconstructionPreset preset)
+	{
+		mode_ = mode;
+		preset_ = preset;
+		reset_ = true;
+		reportedFailure_ = false;
+	}
+
 private:
 	RenderContext *renderContext_ = nullptr;
 	Streamline &streamline_;
@@ -30,7 +40,8 @@ private:
 	const Camera &camera_;
 	const RenderSettings &settings_;
 
-	// main rebuilds the pass when the mode, preset or sizes change.
+	// Renderer::ApplyRayReconstructionSettings changes the mode and preset; main rebuilds the pass when DLSS-RR turns
+	// on or off.
 	DLSSMode mode_ = DLSSMode::Off;
 	DLSSRayReconstructionPreset preset_ = DLSSRayReconstructionPreset::Default;
 	TextureDesc outputDesc_;

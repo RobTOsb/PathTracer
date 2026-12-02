@@ -1,5 +1,6 @@
 #include "Renderer.h"
 
+#include "CpuProfiler.h"
 #include "FrameGenerationPass.h"
 #include "Streamline.h"
 
@@ -92,7 +93,55 @@ Renderer::Renderer(RenderContext *renderContext,
 
 bool Renderer::IsBuiltFor(const RenderSettings &settings) const
 {
-	return settings.renderMode == renderMode_ && settings.dlssMode == dlssMode_ && settings.rrPreset == rrPreset_;
+	// Only DLSS-RR on or off changes the pipelines (DLSS_RR) and which passes there are.
+	return settings.renderMode == renderMode_ &&
+		   (settings.dlssMode == DLSSMode::Off) == (dlssMode_ == DLSSMode::Off);
+}
+
+bool Renderer::ApplyRayReconstructionSettings(RenderContext *renderContext,
+											  Streamline &streamline,
+											  const RenderSettings &settings)
+{
+	if (settings.dlssMode == dlssMode_ && settings.rrPreset == rrPreset_)
+	{
+		return true;
+	}
+	if (!rayReconstruction_)
+	{
+		// Nothing follows them without DLSS-RR. The reference leaves the mode for when it ends, which rebuilds.
+		dlssMode_ = settings.dlssMode;
+		rrPreset_ = settings.rrPreset;
+		return true;
+	}
+
+	uint32_t renderWidth = renderContext->GetRenderWidth();
+	uint32_t renderHeight = renderContext->GetRenderHeight();
+	if (settings.dlssMode != dlssMode_ &&
+		!streamline.GetOptimalRenderSize(settings.dlssMode,
+										 renderContext->GetWindowWidth(),
+										 renderContext->GetWindowHeight(),
+										 renderWidth,
+										 renderHeight))
+	{
+		return false;
+	}
+
+	CPU_SCOPE("Apply DLSS settings");
+	renderContext->WaitForGPUIdle();
+	// Freed before Streamline makes it again for the new mode, size or preset, so two are never held at once.
+	streamline.FreeRayReconstruction();
+	renderContext->SetRenderResolution(renderWidth, renderHeight);
+	pathTracer_.OnRenderResolutionChanged();
+	guideView_->OnRenderResolutionChanged();
+	dlss_->SetModeAndPreset(settings.dlssMode, settings.rrPreset);
+	dlssMode_ = settings.dlssMode;
+	rrPreset_ = settings.rrPreset;
+	logi("Render resolution {}x{}, output {}x{}, DLSS-RR mode or preset changed",
+		 renderContext->GetRenderWidth(),
+		 renderContext->GetRenderHeight(),
+		 renderContext->GetWindowWidth(),
+		 renderContext->GetWindowHeight());
+	return true;
 }
 
 void Renderer::AddSkyPasses(FrameGraph &frame)

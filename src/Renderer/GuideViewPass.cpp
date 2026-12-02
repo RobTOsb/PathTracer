@@ -20,16 +20,7 @@ GuideViewPass::GuideViewPass(RenderContext *renderContext, const PathTracerPass 
 		throw std::runtime_error("Failed to create the guide view pipeline (see the shader log above).");
 	}
 
-	TextureDesc historyDesc = {};
-	historyDesc.width = pathTracer.GetWidth();
-	historyDesc.height = pathTracer.GetHeight();
-	historyDesc.format = Format::R16G16B16A16_FLOAT;
-	historyDesc.usageFlags = ResourceUsageFlags::UnorderedAccess;
-	historyDesc.debugName = "GuideView_History";
-	for (ResourceHandle &history: history_)
-	{
-		history = renderContext->CreateTexture(historyDesc, ResourceViewType::UnorderedAccess);
-	}
+	CreateHistory();
 
 	width_ = renderContext->GetWindowWidth();
 	height_ = renderContext->GetWindowHeight();
@@ -38,10 +29,46 @@ GuideViewPass::GuideViewPass(RenderContext *renderContext, const PathTracerPass 
 
 GuideViewPass::~GuideViewPass()
 {
-	for (ResourceHandle history: history_)
+	DestroyHistory();
+}
+
+void GuideViewPass::CreateHistory()
+{
+	TextureDesc historyDesc = {};
+	historyDesc.width = pathTracer_.GetWidth();
+	historyDesc.height = pathTracer_.GetHeight();
+	historyDesc.format = Format::R16G16B16A16_FLOAT;
+	historyDesc.usageFlags = ResourceUsageFlags::UnorderedAccess;
+	historyDesc.debugName = "GuideView_History";
+	for (ResourceHandle &history: history_)
 	{
-		renderContext_->DestroyResource(history);
+		history = renderContext_->CreateTexture(historyDesc, ResourceViewType::UnorderedAccess);
 	}
+	historyWidth_ = historyDesc.width;
+	historyHeight_ = historyDesc.height;
+}
+
+void GuideViewPass::DestroyHistory()
+{
+	for (ResourceHandle &history: history_)
+	{
+		if (history != InvalidResourceHandle)
+		{
+			renderContext_->DestroyResource(history);
+			history = InvalidResourceHandle;
+		}
+	}
+}
+
+void GuideViewPass::OnRenderResolutionChanged()
+{
+	if (pathTracer_.GetWidth() == historyWidth_ && pathTracer_.GetHeight() == historyHeight_)
+	{
+		return;
+	}
+	DestroyHistory();
+	CreateHistory();
+	lastGuide_ = GUIDE_VIEW_OFF; // nothing in the new history yet
 }
 
 void GuideViewPass::AddPasses(FrameGraph &frame)

@@ -55,6 +55,10 @@ public:
 	// Returns this frame's radiance (RGBA16F), a graph transient.
 	rg::ResourceId AddPasses(FrameGraph &frame);
 
+	// Follows a new RenderContext render resolution (another DLSS mode): remakes the targets read back the next frame
+	// at the new size. Call with the GPU idle.
+	void OnRenderResolutionChanged();
+
 	// This frame's guides, DLSS-RR only.
 	const PathTracerGuides &GetGuides() const
 	{
@@ -169,6 +173,9 @@ private:
 							bool psr,
 							bool sgLightTree) const;
 	ResourceHandle CreateTarget(Format format, const char *debugName) const;
+	// The render-resolution targets the paths read back the next frame, DLSS-RR only.
+	void CreateHistoryTargets();
+	void DestroyHistoryTargets();
 	// A render-resolution target of this frame's graph.
 	rg::ResourceId CreateTransientTarget(FrameGraph &frame, Format format, const char *debugName) const;
 	RenderContext *renderContext_ = nullptr;

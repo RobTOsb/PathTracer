@@ -33,8 +33,14 @@ public:
 	Renderer(const Renderer &) = delete;
 	Renderer &operator=(const Renderer &) = delete;
 
-	// False once the settings ask for another render mode, DLSS mode or preset than this was built for.
+	// False once the settings ask for another render mode than this was built for, or turn DLSS-RR on or off. Another
+	// DLSS mode or preset is ApplyRayReconstructionSettings's.
 	bool IsBuiltFor(const RenderSettings &settings) const;
+
+	// Takes the settings' DLSS mode and preset without rebuilding: frees DLSS-RR's feature, moves to the mode's render
+	// resolution and remakes only what follows it. False, having changed nothing, when the mode has no render size;
+	// main then rebuilds, which turns DLSS-RR off.
+	bool ApplyRayReconstructionSettings(RenderContext *renderContext, Streamline &streamline, const RenderSettings &settings);
 
 	// DLSS Frame Generation can run: DLSS-RR is on, so the path tracer writes the depth and motion vectors it reads.
 	bool CanGenerateFrames() const
@@ -60,8 +66,8 @@ private:
 	// Declared first, so they are set before the passes are made.
 	const bool rayReconstruction_;
 	const RenderMode renderMode_;
-	const DLSSMode dlssMode_;
-	const DLSSRayReconstructionPreset rrPreset_;
+	DLSSMode dlssMode_;
+	DLSSRayReconstructionPreset rrPreset_;
 	const bool frameGeneration_;
 
 	// In the order the frame runs them, so they are destroyed in the reverse.

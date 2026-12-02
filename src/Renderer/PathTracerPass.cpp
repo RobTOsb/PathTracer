@@ -55,19 +55,7 @@ PathTracerPass::PathTracerPass(RenderContext *renderContext,
 		accumulation_ = CreateTarget(Format::R32G32B32A32_FLOAT, "PathTracer_Accumulation");
 	}
 
-	if (rayReconstruction_)
-	{
-		// The guides the paths read back the next frame; the rest are the frame graph's.
-		specularHitDistance_ = CreateTarget(Format::R16_FLOAT, "PathTracer_SpecularHitDistance");
-		psrOutcome_ = CreateTarget(Format::R16_FLOAT, "PathTracer_PsrOutcome");
-
-		BufferDesc cameraStateDesc = {};
-		cameraStateDesc.sizeInBytes = static_cast<uint64_t>(width_) * height_ * sizeof(GpuCameraState);
-		cameraStateDesc.structureByteStride = sizeof(GpuCameraState);
-		cameraStateDesc.usageFlags = ResourceUsageFlags::UnorderedAccess;
-		cameraStateDesc.debugName = "PathTracer_CameraState";
-		cameraState_ = renderContext->CreateBuffer(cameraStateDesc, ResourceViewType::UnorderedAccess);
-	}
+	CreateHistoryTargets();
 
 	frameConstants_.resize(renderContext->GetFramesInFlight());
 	for (ResourceHandle &constants: frameConstants_)
@@ -78,17 +66,60 @@ PathTracerPass::PathTracerPass(RenderContext *renderContext,
 
 PathTracerPass::~PathTracerPass()
 {
-	for (ResourceHandle target: { specularHitDistance_, psrOutcome_, cameraState_, accumulation_ })
+	DestroyHistoryTargets();
+	if (accumulation_ != InvalidResourceHandle)
 	{
-		if (target != InvalidResourceHandle)
-		{
-			renderContext_->DestroyResource(target);
-		}
+		renderContext_->DestroyResource(accumulation_);
 	}
 	for (ResourceHandle constants: frameConstants_)
 	{
 		renderContext_->DestroyResource(constants);
 	}
+}
+
+void PathTracerPass::CreateHistoryTargets()
+{
+	if (!rayReconstruction_)
+	{
+		return;
+	}
+	// The guides the paths read back the next frame; the rest are the frame graph's.
+	specularHitDistance_ = CreateTarget(Format::R16_FLOAT, "PathTracer_SpecularHitDistance");
+	psrOutcome_ = CreateTarget(Format::R16_FLOAT, "PathTracer_PsrOutcome");
+
+	BufferDesc cameraStateDesc = {};
+	cameraStateDesc.sizeInBytes = static_cast<uint64_t>(width_) * height_ * sizeof(GpuCameraState);
+	cameraStateDesc.structureByteStride = sizeof(GpuCameraState);
+	cameraStateDesc.usageFlags = ResourceUsageFlags::UnorderedAccess;
+	cameraStateDesc.debugName = "PathTracer_CameraState";
+	cameraState_ = renderContext_->CreateBuffer(cameraStateDesc, ResourceViewType::UnorderedAccess);
+}
+
+void PathTracerPass::DestroyHistoryTargets()
+{
+	for (ResourceHandle *target: { &specularHitDistance_, &psrOutcome_, &cameraState_ })
+	{
+		if (*target != InvalidResourceHandle)
+		{
+			renderContext_->DestroyResource(*target);
+			*target = InvalidResourceHandle;
+		}
+	}
+}
+
+void PathTracerPass::OnRenderResolutionChanged()
+{
+	const uint width = renderContext_->GetRenderWidth();
+	const uint height = renderContext_->GetRenderHeight();
+	if (width == width_ && height == height_)
+	{
+		return;
+	}
+	// The old ones go first, so the two sizes are never held at once. The caller has waited for the GPU.
+	DestroyHistoryTargets();
+	width_ = width;
+	height_ = height;
+	CreateHistoryTargets();
 }
 
 const PathTracerPass::Pipeline *PathTracerPass::SelectPipeline()
