@@ -8,6 +8,7 @@
 #include "Renderer/FrameGraph.h"
 #include "SceneCache.h"
 #include "SceneTransformsInterop.h"
+#include "Streaming/GeometryStreamer.h"
 #include "Streaming/TextureStreamer.h"
 
 #include "fmtlog.h"
@@ -510,7 +511,8 @@ namespace
 
 RenderGPUScene::RenderGPUScene(RenderContext *renderContext) :
 	renderContext_(renderContext), lightTreeBuilder_(std::make_unique<LightTreeBuilder>(renderContext)),
-	textureStreamer_(std::make_unique<TextureStreamer>(renderContext))
+	textureStreamer_(std::make_unique<TextureStreamer>(renderContext)),
+	geometryStreamer_(std::make_unique<GeometryStreamer>(renderContext))
 {
 	std::fill(std::begin(streamBuffers_), std::end(streamBuffers_), InvalidResourceHandle);
 	std::fill(std::begin(streamBufferIndices), std::end(streamBufferIndices), InvalidResourceDescriptorIndex);
@@ -536,6 +538,19 @@ RenderGPUScene::RenderGPUScene(RenderContext *renderContext) :
 	if (previousTransformsPipeline_ == InvalidPipelineHandle)
 	{
 		throw std::runtime_error("Failed to create the previous transforms pipeline (see the shader log above).");
+	}
+	// ClusterLod.slang's kernels, in the order lodPipelines_ holds them.
+	static const char *const kLodKernels[] = {
+		"Clear", "ApplyResidency", "Traverse", "SelectClusters", "AllocateBlases", "ScatterReferences", "WriteInstances",
+	};
+	static_assert(std::size(kLodKernels) == sizeof(lodPipelines_) / sizeof(lodPipelines_[0]));
+	for (size_t k = 0; k < std::size(kLodKernels); ++k)
+	{
+		lodPipelines_[k] = renderContext->CreateComputePipeline(PATHTRACER_SHADER_DIR "ClusterLod.slang", kLodKernels[k]);
+		if (lodPipelines_[k] == InvalidPipelineHandle)
+		{
+			throw std::runtime_error("Failed to create the cluster LOD pipelines (see the shader log above).");
+		}
 	}
 }
 
@@ -993,6 +1008,7 @@ void RenderGPUScene::UseForTracing(rg::Pass &pass, FrameGraph &frame, bool opaci
 	{
 		frame.UseBuffer(pass, GetPreviousShadowTLASSRV(opacityMicromaps), "Scene_PreviousShadowTLAS", structure);
 	}
+	UseClusterLodStructures(pass, frame, previousShadows, structure);
 	const rg::Access read = rg::Access::RaytracingShaderRead;
 	// For the object motion vectors; Scene/Previous transforms writes it.
 	frame.UseBuffer(pass, previousTransforms_, "Scene_PreviousTransforms", read);
@@ -1632,6 +1648,7 @@ void RenderGPUScene::BuildGPUScene(const Scene::GLTFScene &scene, const std::fil
 	meshletData_.clear();
 	meshletVertices_.clear();
 	meshletTriangles_.clear();
+	clusterLod_.Clear();
 
 	// Materials are appended with one extra default entry at the end for primitives that have none.
 	const uint32_t defaultMaterialIndex = static_cast<uint32_t>(scene.GetMaterialCount());
@@ -1714,6 +1731,7 @@ void RenderGPUScene::BuildGPUScene(const Scene::GLTFScene &scene, const std::fil
 	BuildAnimation(scene, FillInstances(scene));
 	PrepareAnimation();
 	ComputeBounds(scene);
+	BuildClusterLods();
 
 	SceneCacheWriter writer;
 	cacheWriter_ = !cachePath.empty() && writer.Open(cachePath) ? &writer : nullptr;
@@ -1777,6 +1795,39 @@ void RenderGPUScene::BuildGPUScene(const Scene::GLTFScene &scene, const std::fil
 	textureStreamer_->SetMaterialTextures(MaterialTextures(materials));
 
 	ReleaseStaging();
+}
+
+void RenderGPUScene::BuildClusterLods()
+{
+	// The large primitives that never deform. Whether an instance of one uses its LODs is decided per build of the
+	// instance structures (BuildInstanceStructures), as it depends on the settings and its material.
+	static_assert(offsetof(GpuVertex, position) == 0 && offsetof(GpuVertex, normal) == 3 * sizeof(float) &&
+				  offsetof(GpuVertex, texCoord) == 6 * sizeof(float));
+	std::vector<ClusterLod::PrimitiveSource> sources;
+	for (uint32_t p = 0; p < static_cast<uint32_t>(primitiveDescs.size()); ++p)
+	{
+		const PrimitiveGPUDesc &desc = primitiveDescs[p];
+		if (desc.indexCount / 3 < ClusterLod::kMinTriangles || (p < primitiveSkinned_.size() && primitiveSkinned_[p]))
+		{
+			continue;
+		}
+		ClusterLod::PrimitiveSource source;
+		source.primitive = p;
+		source.positions = &vertices_[desc.vertexOffset].position.x;
+		source.stride = sizeof(GpuVertex);
+		source.vertexCount = desc.vertexCount;
+		source.indices = std::span<const uint32_t>(indices_.data() + desc.indexOffset, desc.indexCount);
+		sources.push_back(source);
+	}
+	// The sources point into indices_, which the build appends to.
+	std::vector<uint32_t> clusterIndices;
+	ClusterLod::Build(sources, clusterLod_, clusterIndices);
+	const uint32_t base = static_cast<uint32_t>(indices_.size());
+	for (ClusterLod::ClusterInfo &info: clusterLod_.clusterInfos)
+	{
+		info.indexOffset += base;
+	}
+	indices_.insert(indices_.end(), clusterIndices.begin(), clusterIndices.end());
 }
 
 void RenderGPUScene::ReleaseStaging()
@@ -1846,6 +1897,14 @@ void RenderGPUScene::SerialiseTables(Archive &archive,
 	archive.Table(morphDeltas_);
 	archive.Table(sceneCameras_);
 	archive.Table(punctualLights_);
+	archive.Table(clusterLod_.geometries);
+	archive.Table(clusterLod_.primitives);
+	archive.Table(clusterLod_.groups);
+	archive.Table(clusterLod_.groupInfos);
+	archive.Table(clusterLod_.parents);
+	archive.Table(clusterLod_.clusters);
+	archive.Table(clusterLod_.clusterInfos);
+	archive.Table(clusterLod_.nodes);
 	archive.Value(boundsMin_);
 	archive.Value(boundsMax_);
 }
@@ -2082,7 +2141,8 @@ bool RenderGPUScene::LoadGPUScene(const std::filesystem::path &cachePath)
 	std::vector<uint32_t> emitters;
 	SerialiseTables(reader, materials, emitters, emissiveLights_);
 	const std::vector<SceneCacheTexture> &cachedTextures = reader.GetTextures();
-	if (!reader.EndTables() || !ValidateTables(materials, static_cast<uint32_t>(cachedTextures.size())))
+	if (!reader.EndTables() || !ValidateTables(materials, static_cast<uint32_t>(cachedTextures.size())) ||
+		!ClusterLod::Validate(clusterLod_, indices_.size(), primitiveDescs.size()))
 	{
 		logw("GPUScene: '{}' is damaged", cachePath.string());
 		meshDescs.clear();
@@ -2107,6 +2167,7 @@ bool RenderGPUScene::LoadGPUScene(const std::filesystem::path &cachePath)
 		morphDeltas_.clear();
 		sceneCameras_.clear();
 		punctualLights_.clear();
+		clusterLod_.Clear();
 		ReleaseStaging();
 		return false;
 	}
@@ -3807,6 +3868,9 @@ void RenderGPUScene::DestroyInstanceStructures()
 	}
 	frameTlases_.clear();
 	DestroyPartitionedTLASState();
+	DestroyClusterLodState();
+	geometryStreamer_->Stop();
+	lodClustered_ = false;
 	for (std::vector<AccelerationStructureHandle> *list:
 		 { &blases_, &ommBlases_, &prototypeBlases_, &prototypeOmmBlases_ })
 	{
@@ -3892,6 +3956,34 @@ void RenderGPUScene::BuildInstanceStructures()
 	// takes the place of its group's first ref. Only static refs without emissive triangles are merged: the
 	// emitter tables and last frame's transforms stay per TLAS instance.
 	const std::vector<TLASInstanceRef> refs = EnumerateTLASInstances();
+
+	// The refs that trace their primitive's cluster LODs: of a primitive with a hierarchy that does not deform, has no
+	// micromaps and emits no light (the emitter tables are per triangle of the whole primitive), placed by partitioned
+	// TLASes, whose instance updates point them at each frame's BLAS.
+	lodActive_ = false;
+	const bool haveBounds = primitiveBounds_.size() == primitiveDescs.size();
+	std::vector<uint32_t> lodGeometryOf(primitiveDescs.size(), UINT32_MAX);
+	if (useClusterLod_ && usePartitionedTlas_ && haveBounds && !clusterLod_.Empty() &&
+		renderContext_->SupportsPartitionedTLAS() && renderContext_->SupportsClusterAccelerationStructures())
+	{
+		for (uint32_t g = 0; g < static_cast<uint32_t>(clusterLod_.primitives.size()); ++g)
+		{
+			const uint32_t p = clusterLod_.primitives[g];
+			if (p < primitiveDescs.size() && !primitiveSkinned_[p] && !hasMicromaps(p))
+			{
+				lodGeometryOf[p] = g;
+			}
+		}
+	}
+	std::vector<uint8_t> refLod(refs.size(), 0);
+	bool anyLod = false;
+	for (uint32_t r = 0; r < static_cast<uint32_t>(refs.size()); ++r)
+	{
+		const bool emissive = r < emitters_.size() && emitters_[r] != INVALID_LIGHT_INDEX;
+		refLod[r] = !emissive && lodGeometryOf[refs[r].primitive] != UINT32_MAX;
+		anyLod |= refLod[r] != 0;
+	}
+
 	std::vector<uint32_t> prototypeOfRef(refs.size(), UINT32_MAX);
 	std::vector<uint8_t> leadsGroup(refs.size(), 0);
 	std::vector<std::vector<uint32_t>> prototypes; // the primitives of each, in its geometry order
@@ -3902,7 +3994,7 @@ void RenderGPUScene::BuildInstanceStructures()
 		for (uint32_t r = 0; r < static_cast<uint32_t>(refs.size()); ++r)
 		{
 			const bool emissive = r < emitters_.size() && emitters_[r] != INVALID_LIGHT_INDEX;
-			if (!emissive && dynamicOfInstance_[refs[r].instance] == UINT32_MAX)
+			if (!emissive && !refLod[r] && dynamicOfInstance_[refs[r].instance] == UINT32_MAX)
 			{
 				candidates.push_back(r);
 			}
@@ -3962,12 +4054,42 @@ void RenderGPUScene::BuildInstanceStructures()
 		}
 	}
 
+	// The cluster rows go after the primitive descs and the prototypes' rows, and each LOD instance's InstanceID is its
+	// geometry's first cluster row, which has to fit in 24 bits.
+	uint32_t prototypeRowCount = 0;
+	for (const std::vector<uint32_t> &parts: prototypes)
+	{
+		prototypeRowCount += static_cast<uint32_t>(parts.size());
+	}
+	const uint32_t clusterRowBase = static_cast<uint32_t>(primitiveDescs.size()) + prototypeRowCount;
+	if (anyLod)
+	{
+		uint32_t lastFirstCluster = 0;
+		for (const ClusterLodGeometry &geometry: clusterLod_.geometries)
+		{
+			lastFirstCluster = std::max(lastFirstCluster, geometry.firstCluster);
+		}
+		if (static_cast<uint64_t>(clusterRowBase) + lastFirstCluster >= (1u << 24))
+		{
+			logw("GPUScene: too many primitive rows for cluster LOD instance IDs; tracing full detail");
+			anyLod = false;
+		}
+		else if (!StartGeometryStreaming())
+		{
+			anyLod = false;
+		}
+		if (!anyLod)
+		{
+			std::fill(refLod.begin(), refLod.end(), 0);
+		}
+	}
+
 	// A BLAS per primitive that some TLAS instance has to itself, and one per prototype, each with its micromap
 	// twin if a part has micromaps.
 	std::vector<uint8_t> ownBlas(primitiveDescs.size(), 0);
 	for (uint32_t r = 0; r < static_cast<uint32_t>(refs.size()); ++r)
 	{
-		if (prototypeOfRef[r] == UINT32_MAX)
+		if (prototypeOfRef[r] == UINT32_MAX && !refLod[r])
 		{
 			ownBlas[refs[r].primitive] = 1;
 		}
@@ -4062,7 +4184,7 @@ void RenderGPUScene::BuildInstanceStructures()
 	// Each prototype's rows again after the primitive descs, so that a hit's row is InstanceID() + GeometryIndex().
 	std::vector<uint32_t> prototypeRow(prototypes.size());
 	std::vector<PrimitiveGPUDesc> rows;
-	if (!prototypes.empty())
+	if (!prototypes.empty() || anyLod)
 	{
 		rows = primitiveDescs;
 		for (size_t j = 0; j < prototypes.size(); ++j)
@@ -4072,6 +4194,26 @@ void RenderGPUScene::BuildInstanceStructures()
 			{
 				rows.push_back(primitiveDescs[p]);
 			}
+		}
+	}
+	// Then one per cluster, CLUSTER_LOD_ROW, with its primitive's vertices and material and its own triangles: a CLAS's
+	// geometry index is its cluster's within its geometry, so a hit's row is InstanceID() + GeometryIndex() here too.
+	if (anyLod)
+	{
+		rows.reserve(rows.size() + clusterLod_.clusters.size());
+		for (uint32_t c = 0; c < static_cast<uint32_t>(clusterLod_.clusters.size()); ++c)
+		{
+			const ClusterLodCluster &cluster = clusterLod_.clusters[c];
+			const uint32_t geometry = clusterLod_.groupInfos[cluster.group].geometry;
+			const PrimitiveGPUDesc &source = primitiveDescs[clusterLod_.primitives[geometry]];
+			PrimitiveGPUDesc row = source;
+			row.meshletOffset = cluster.group;
+			row.meshletVerticesOffset = c;
+			row.meshletTrianglesOffset = 0;
+			row.meshletCount = CLUSTER_LOD_ROW;
+			row.indexOffset = clusterLod_.clusterInfos[c].indexOffset;
+			row.indexCount = 3u * clusterLod_.clusterInfos[c].triangleCount;
+			rows.push_back(row);
 		}
 	}
 
@@ -4086,7 +4228,9 @@ void RenderGPUScene::BuildInstanceStructures()
 	// bounds change), and its world bounds where it was built.
 	std::vector<uint8_t> tlasMoving;
 	std::vector<TLASInstanceBounds> tlasBounds;
-	const bool haveBounds = primitiveBounds_.size() == primitiveDescs.size();
+	// The LOD instances, and per TLAS instance its coarsest cluster BLAS (0 for the others).
+	std::vector<LodTlasInstance> lodInstances;
+	std::vector<uint64_t> lodBlasAddresses;
 	auto worldBounds = [&](uint32_t instance, std::span<const uint32_t> parts)
 	{
 		const float *m = instances[instance].worldMatrix;
@@ -4131,7 +4275,27 @@ void RenderGPUScene::BuildInstanceStructures()
 		tlasInstance.hitGroupIndex = 0;
 		AccelerationStructureHandle ommBlas;
 		bool mask2State;
-		if (prototype == UINT32_MAX)
+		if (refLod[r])
+		{
+			// No BLAS of its own: its geometry's coarsest cluster BLAS by address, then each frame's.
+			const uint32_t geometry = lodGeometryOf[ref.primitive];
+			tlasInstance.blas = InvalidAccelerationStructureHandle;
+			tlasInstance.instanceID = clusterRowBase + clusterLod_.geometries[geometry].firstCluster;
+			ommBlas = InvalidAccelerationStructureHandle;
+			mask2State = false;
+			LodTlasInstance lod = {};
+			lod.tlasInstance = static_cast<uint32_t>(tlasInstances.size());
+			lod.geometry = geometry;
+			lod.dynamicInstance = dynamicOfInstance_[ref.instance];
+			lod.mover = UINT32_MAX; // numbered below, once every instance is known
+			std::memcpy(lod.transform, tlasInstance.transform, sizeof(lod.transform));
+			lod.boundsMin = primitiveBounds_[ref.primitive].first;
+			lod.boundsMax = primitiveBounds_[ref.primitive].second;
+			lodInstances.push_back(lod);
+			lodBlasAddresses.resize(tlasInstances.size() + 1, 0);
+			lodBlasAddresses.back() = geometryStreamer_->GetCoarsestBlasAddress(geometry);
+		}
+		else if (prototype == UINT32_MAX)
 		{
 			tlasInstance.blas = blases_[ref.primitive];
 			tlasInstance.instanceID = ref.primitive;
@@ -4163,7 +4327,7 @@ void RenderGPUScene::BuildInstanceStructures()
 		omm2StateTlasInstances.push_back(tlasInstance);
 		tlasRefs.push_back(ref);
 		refOfTlasInstance.push_back(r);
-		const bool skinnedBlas = prototype == UINT32_MAX && primitiveSkinned_[ref.primitive];
+		const bool skinnedBlas = prototype == UINT32_MAX && !refLod[r] && primitiveSkinned_[ref.primitive];
 		tlasMoving.push_back(dynamicOfInstance_[ref.instance] != UINT32_MAX || skinnedBlas ? 1 : 0);
 		tlasBounds.push_back(prototype == UINT32_MAX
 									 ? worldBounds(ref.instance, std::span<const uint32_t>(&ref.primitive, 1))
@@ -4210,7 +4374,19 @@ void RenderGPUScene::BuildInstanceStructures()
 		return;
 	}
 
-	// The tables the hit shaders index by InstanceID() and InstanceIndex(), where merging changed them.
+	// The tables the hit shaders index by InstanceID() and InstanceIndex(), where merging or the cluster rows changed
+	// them.
+	lodBlasAddresses.resize(anyLod ? tlasInstances.size() : 0, 0);
+	if (!rows.empty())
+	{
+		const UploadBatchHandle batch = renderContext_->BeginUpload();
+		BufferDesc desc = {};
+		desc.sizeInBytes = rows.size() * sizeof(PrimitiveGPUDesc);
+		desc.structureByteStride = sizeof(PrimitiveGPUDesc);
+		desc.debugName = "Scene_TLASPrimitives";
+		tlasPrimitiveBuffer_ = renderContext_->CreateBuffer(desc, ResourceViewType::ShaderResource, rows.data(), batch);
+		renderContext_->EndUpload(batch);
+	}
 	if (!prototypes.empty())
 	{
 		const uint32_t shift = static_cast<uint32_t>(tlasInstances.size());
@@ -4227,10 +4403,6 @@ void RenderGPUScene::BuildInstanceStructures()
 
 		const UploadBatchHandle batch = renderContext_->BeginUpload();
 		BufferDesc desc = {};
-		desc.sizeInBytes = rows.size() * sizeof(PrimitiveGPUDesc);
-		desc.structureByteStride = sizeof(PrimitiveGPUDesc);
-		desc.debugName = "Scene_TLASPrimitives";
-		tlasPrimitiveBuffer_ = renderContext_->CreateBuffer(desc, ResourceViewType::ShaderResource, rows.data(), batch);
 		desc.sizeInBytes = emitters.size() * sizeof(uint32_t);
 		desc.structureByteStride = sizeof(uint32_t);
 		desc.debugName = "Scene_TLASEmitters";
@@ -4251,7 +4423,46 @@ void RenderGPUScene::BuildInstanceStructures()
 												  anyMicromaps ? &ommTlasInstances : nullptr,
 												  anyMaskMicromaps ? &omm2StateTlasInstances : nullptr };
 	partitionedTlas_ = usePartitionedTlas_ && renderContext_->SupportsPartitionedTLAS() &&
-					   BuildPartitionedTLASes(tlasRefs, tlasMoving, tlasBounds, kinds);
+					   BuildPartitionedTLASes(tlasRefs, tlasMoving, tlasBounds, kinds, lodBlasAddresses);
+	if (!lodInstances.empty() && !partitionedTlas_)
+	{
+		// Refused: the LOD instances trace their primitives whole, with BLASes made now. The streamer has recorded its
+		// first builds, so it stays, idle, until the structures are destroyed.
+		logw("GPUScene: cluster LOD needs the partitioned TLASes; tracing full detail");
+		std::vector<AccelerationStructureHandle> made;
+		for (const LodTlasInstance &lod: lodInstances)
+		{
+			const uint32_t p = tlasRefs[lod.tlasInstance].primitive;
+			if (blases_[p] == InvalidAccelerationStructureHandle)
+			{
+				blases_[p] = renderContext_->CreateBLAS(geometryOf(p, false));
+				made.push_back(blases_[p]);
+			}
+			for (std::vector<TLASInstance> *list: { &tlasInstances, &ommTlasInstances, &omm2StateTlasInstances })
+			{
+				(*list)[lod.tlasInstance].blas = blases_[p];
+				(*list)[lod.tlasInstance].instanceID = p;
+			}
+		}
+		renderContext_->BuildCompactedBLASes(made);
+		builtBlases.insert(builtBlases.end(), made.begin(), made.end());
+		lodInstances.clear();
+	}
+	// Each LOD instance's write among the movers', which are numbered in TLAS instance order.
+	if (!lodInstances.empty())
+	{
+		uint32_t mover = 0;
+		size_t next = 0;
+		for (uint32_t i = 0; i < static_cast<uint32_t>(tlasMoving.size()) && next < lodInstances.size(); ++i)
+		{
+			if (lodInstances[next].tlasInstance == i)
+			{
+				lodInstances[next].mover = tlasMoving[i] != 0 ? mover : UINT32_MAX;
+				++next;
+			}
+			mover += tlasMoving[i] != 0 ? 1 : 0;
+		}
+	}
 	for (FrameTLASes &frame: frameTlases_)
 	{
 		if (!partitionedTlas_)
@@ -4333,6 +4544,11 @@ void RenderGPUScene::BuildInstanceStructures()
 	renderContext_->EndUpload(transformBatch);
 	gpuTransformsPose_ = dynamicPoseGeneration_;
 	previousTransformsPose_ = dynamicPoseGeneration_;
+	lodClustered_ = !lodInstances.empty();
+	if (lodClustered_)
+	{
+		CreateClusterLodState(lodInstances);
+	}
 	renderContext_->UAVBarrierForAccelerationStructures();
 	for (FrameTLASes &frame: frameTlases_)
 	{
@@ -4365,7 +4581,8 @@ void RenderGPUScene::BuildInstanceStructures()
 bool RenderGPUScene::BuildPartitionedTLASes(std::span<const TLASInstanceRef> tlasRefs,
 											std::span<const uint8_t> moving,
 											std::span<const TLASInstanceBounds> bounds,
-											const std::vector<TLASInstance> *kinds[3])
+											const std::vector<TLASInstance> *kinds[3],
+											std::span<const uint64_t> blasAddresses)
 {
 	const auto start = std::chrono::steady_clock::now();
 	const uint32_t n = static_cast<uint32_t>(tlasRefs.size());
@@ -4468,6 +4685,22 @@ bool RenderGPUScene::BuildPartitionedTLASes(std::span<const TLASInstanceRef> tla
 				instance.flags = source.flags;
 				instance.instanceIndex = i;
 				instance.partition = partitionOf[i];
+				instance.blasAddress = i < blasAddresses.size() ? blasAddresses[i] : 0;
+				instance.explicitBounds = instance.blasAddress != 0;
+				if (instance.explicitBounds)
+				{
+					// A little larger than the bounds, which the build's own transform of the vertices may round past.
+					const TLASInstanceBounds &b = bounds[i];
+					const float pad = 1.0e-5f * diagonal(b.lo, b.hi) + 1.0e-6f;
+					const float lo[3] = { b.lo.x, b.lo.y, b.lo.z };
+					const float hi[3] = { b.hi.x, b.hi.y, b.hi.z };
+					for (uint32_t a = 0; a < 3; ++a)
+					{
+						const float slack = pad + 1.0e-6f * std::max(std::abs(lo[a]), std::abs(hi[a]));
+						instance.boundsMin[a] = lo[a] - slack;
+						instance.boundsMax[a] = hi[a] + slack;
+					}
+				}
 			}
 			const std::vector<AccelerationStructureHandle> handles =
 					renderContext_->CreatePartitionedTLASes(desc, list, frames);
@@ -4593,6 +4826,13 @@ void RenderGPUScene::AddPartitionedTLASPasses(FrameGraph &frame, bool rebuild, b
 				})));
 	}
 
+	// The LOD selection, after the movers' transforms, which it patches the LOD movers' writes beside.
+	const bool lod = lodActive_;
+	if (lod)
+	{
+		AddClusterLodPasses(frame);
+	}
+
 	// Each partitioned TLAS of the set rebuilds, in place, only the partitions the movers are in.
 	rg::Pass pass = rg::Pass::Compute("Scene/TLAS update");
 	const rg::Access build = rg::Access::AccelerationStructureBuildWrite;
@@ -4613,6 +4853,10 @@ void RenderGPUScene::AddPartitionedTLASPasses(FrameGraph &frame, bool rebuild, b
 	{
 		frame.UseBuffer(pass, vertexBuffer_, "Scene_Vertices", rg::Access::AccelerationStructureBuildInput);
 	}
+	if (lod)
+	{
+		UseClusterLodUpdate(pass, frame);
+	}
 
 	uint64_t regionOffsets[3] = {};
 	for (uint32_t k = 0; k < 3; ++k)
@@ -4621,7 +4865,7 @@ void RenderGPUScene::AddPartitionedTLASPasses(FrameGraph &frame, bool rebuild, b
 	}
 	const ResourceHandle writes = ptlasWrites_;
 	frame.AddPass(std::move(pass.Executes(
-			[this, target, rebuild, rebuildSkins, writes, moverCount, regionOffsets](rg::PassContext &ctx)
+			[this, target, rebuild, rebuildSkins, writes, moverCount, regionOffsets, lod](rg::PassContext &ctx)
 			{
 				if (rebuildSkins)
 				{
@@ -4632,17 +4876,26 @@ void RenderGPUScene::AddPartitionedTLASPasses(FrameGraph &frame, bool rebuild, b
 					}
 					ctx.rc.UAVBarrierForAccelerationStructures();
 				}
-				if (!rebuild || moverCount == 0)
-				{
-					return;
-				}
 				const AccelerationStructureHandle tlases[3] = { target.tlas, target.ommTlas, target.omm2StateTlas };
-				for (uint32_t k = 0; k < 3; ++k)
+				const bool write = rebuild && moverCount > 0;
+				if (write)
 				{
-					if (tlases[k] != InvalidAccelerationStructureHandle)
+					for (uint32_t k = 0; k < 3; ++k)
 					{
-						ctx.rc.UpdatePartitionedTLAS(tlases[k], writes, regionOffsets[k], moverCount);
+						if (tlases[k] != InvalidAccelerationStructureHandle)
+						{
+							ctx.rc.UpdatePartitionedTLAS(tlases[k], writes, regionOffsets[k], moverCount);
+						}
 					}
+				}
+				if (lod)
+				{
+					// The LOD instances' new BLASes, a separate operation on each TLAS after the writes.
+					if (write)
+					{
+						ctx.rc.UAVBarrierForAccelerationStructures();
+					}
+					ApplyClusterLodUpdate(ctx.rc, tlases);
 				}
 			})));
 }
@@ -4737,9 +4990,33 @@ void RenderGPUScene::AddAccelerationStructurePasses(FrameGraph &frame)
 	tlasFramesUpdated_ = std::min(tlasFramesUpdated_ + 1, 2u);
 	FrameTLASes &tlases = frameTlases_[tlasFrame_];
 	// With dynamic instances the pass is there every frame, building only when the pose changed, so that pausing or
-	// moving does not change the graph. A static scene's TLASes never change, so it has none.
+	// moving does not change the graph. A static scene's TLASes only change for its LOD instances.
 	if (dynamicTlasInstances_.empty())
 	{
+		if (lodActive_)
+		{
+			AddClusterLodPasses(frame);
+			rg::Pass pass = rg::Pass::Compute("Scene/TLAS update");
+			const rg::Access build = rg::Access::AccelerationStructureBuildWrite;
+			frame.UseBuffer(pass, tlases.tlasSRV, "Scene_TLAS", build);
+			if (tlases.ommTlas != InvalidAccelerationStructureHandle)
+			{
+				frame.UseBuffer(pass, tlases.ommTlasSRV, "Scene_TLAS_OMM", build);
+			}
+			if (tlases.omm2StateTlas != InvalidAccelerationStructureHandle)
+			{
+				frame.UseBuffer(pass, tlases.omm2StateTlasSRV, "Scene_TLAS_OMM2State", build);
+			}
+			UseClusterLodUpdate(pass, frame);
+			const FrameTLASes target = tlases;
+			frame.AddPass(std::move(pass.Executes(
+					[this, target](rg::PassContext &ctx)
+					{
+						const AccelerationStructureHandle structures[3] = { target.tlas, target.ommTlas,
+																			target.omm2StateTlas };
+						ApplyClusterLodUpdate(ctx.rc, structures);
+					})));
+		}
 		return;
 	}
 	AddPoseUploadPasses(frame);

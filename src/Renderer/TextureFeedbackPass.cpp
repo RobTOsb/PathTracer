@@ -4,6 +4,7 @@
 #include "FrameGraph.h"
 #include "RenderSettings.h"
 #include "Scene/RenderGPUScene.h"
+#include "Streaming/GeometryStreamer.h"
 #include "Streaming/TextureStreamer.h"
 #include "TextureStreamingInterop.h"
 
@@ -18,11 +19,14 @@ namespace
 TextureFeedbackPass::TextureFeedbackPass(RenderContext *renderContext,
 										 const RenderGPUScene &scene,
 										 TextureStreamer &streamer,
+										 GeometryStreamer &geometryStreamer,
 										 const Camera &camera,
 										 const RenderSettings &settings) :
-	scene_(scene), streamer_(streamer), camera_(camera), settings_(settings)
+	scene_(scene), streamer_(streamer), geometryStreamer_(geometryStreamer), camera_(camera), settings_(settings)
 {
-	pipeline_ = renderContext->CreateComputePipeline(PATHTRACER_SHADER_DIR "TextureFeedback.slang", "TextureFeedback");
+	// Its ray queries may meet the cluster LODs' acceleration structures: the pipeline allows them for its pre-6.9 shader.
+	pipeline_ = renderContext->CreateComputePipeline(
+			PATHTRACER_SHADER_DIR "TextureFeedback.slang", "TextureFeedback", {}, renderContext->SupportsClusterAccelerationStructures());
 	if (pipeline_ == InvalidPipelineHandle)
 	{
 		throw std::runtime_error("Failed to create the texture feedback pipeline (see the shader log above).");
@@ -31,7 +35,9 @@ TextureFeedbackPass::TextureFeedbackPass(RenderContext *renderContext,
 
 void TextureFeedbackPass::AddPasses(FrameGraph &frame)
 {
-	if (!streamer_.IsActive() || !scene_.HasGeometry())
+	const bool textures = streamer_.IsActive();
+	const bool geometry = scene_.IsClusterLodActive() && geometryStreamer_.IsActive();
+	if ((!textures && !geometry) || !scene_.HasGeometry())
 	{
 		return;
 	}
@@ -52,20 +58,38 @@ void TextureFeedbackPass::AddPasses(FrameGraph &frame)
 	constants.right = camera_.GetRight() * tanX;
 	constants.size = width | height << 16;
 	constants.up = camera_.GetUp() * tanY;
-	constants.pattern = tile % TEXTURE_FEEDBACK_STRIDE | (tile / TEXTURE_FEEDBACK_STRIDE) << 8;
+	static_assert(TEXTURE_FEEDBACK_STRIDE <= 4, "the pattern has two bits per axis");
+	constants.pattern = tile % TEXTURE_FEEDBACK_STRIDE | (tile / TEXTURE_FEEDBACK_STRIDE) << 2;
+	if (geometry)
+	{
+		constants.pattern |= (frame.DescriptorIndex(geometryStreamer_.GetFeedbackBuffer()) + 1) << 4;
+	}
 	constants.front = camera_.GetFront();
-	constants.feedbackHandle = frame.DescriptorIndex(streamer_.GetFeedbackBuffer());
+	constants.feedbackHandle = textures ? frame.DescriptorIndex(streamer_.GetFeedbackBuffer()) : TEXTURE_FEEDBACK_NONE;
 
-	const uint64_t bytes = static_cast<uint64_t>(streamer_.GetMaterialCount()) * sizeof(uint32_t);
-	const rg::ResourceId feedback = frame.ImportBuffer(streamer_.GetFeedbackBuffer(), "TextureFeedback");
-	const rg::ResourceId zeros = frame.ImportBuffer(streamer_.GetFeedbackZeros(), "TextureFeedback_Zeros");
-	const rg::ResourceId readback = frame.ImportBuffer(streamer_.BeginReadback(), "TextureFeedback_Readback");
-
-	frame.AddPass(rg::Pass::Copy("TextureFeedback/Clear")
-						  .Reads(zeros)
-						  .Writes(feedback)
-						  .Executes([zeros, feedback, bytes](rg::PassContext &ctx)
-									{ ctx.rc.CopyBufferRegion(ctx.Get(feedback), 0, ctx.Get(zeros), 0, bytes); }));
+	const uint64_t bytes = textures ? static_cast<uint64_t>(streamer_.GetMaterialCount()) * sizeof(uint32_t) : 0;
+	rg::ResourceId feedback;
+	rg::ResourceId readback;
+	if (textures)
+	{
+		feedback = frame.ImportBuffer(streamer_.GetFeedbackBuffer(), "TextureFeedback");
+		const rg::ResourceId zeros = frame.ImportBuffer(streamer_.GetFeedbackZeros(), "TextureFeedback_Zeros");
+		readback = frame.ImportBuffer(streamer_.BeginReadback(), "TextureFeedback_Readback");
+		frame.AddPass(rg::Pass::Copy("TextureFeedback/Clear")
+							  .Reads(zeros)
+							  .Writes(feedback)
+							  .Executes([zeros, feedback, bytes](rg::PassContext &ctx)
+										{ ctx.rc.CopyBufferRegion(ctx.Get(feedback), 0, ctx.Get(zeros), 0, bytes); }));
+	}
+	// The LOD selection cleared and filled the geometry feedback this frame (RenderGPUScene::AddClusterLodPasses).
+	rg::ResourceId geometryFeedback;
+	rg::ResourceId geometryReadback;
+	const uint64_t geometryBytes = geometry ? geometryStreamer_.GetFeedbackBytes() : 0;
+	if (geometry)
+	{
+		geometryFeedback = frame.ImportBuffer(geometryStreamer_.GetFeedbackBuffer(), "ClusterLod_Feedback");
+		geometryReadback = frame.ImportBuffer(geometryStreamer_.BeginReadback(), "ClusterLod_FeedbackReadback");
+	}
 
 	// The scene's other tables are uploaded once and stay out of the graph; skinning writes the vertices.
 	rg::Pass trace = rg::Pass::Compute("TextureFeedback/Trace");
@@ -74,7 +98,15 @@ void TextureFeedbackPass::AddPasses(FrameGraph &frame)
 	{
 		frame.UseBuffer(trace, scene_.GetVertexBuffer(), "Scene_Vertices", rg::Access::ComputeShaderRead);
 	}
-	FrameGraph::Use(trace, feedback, rg::Access::ComputeShaderReadWrite);
+	scene_.UseClusterLodStructures(trace, frame, false, rg::Access::AccelerationStructureRead);
+	if (textures)
+	{
+		FrameGraph::Use(trace, feedback, rg::Access::ComputeShaderReadWrite);
+	}
+	if (geometry)
+	{
+		FrameGraph::Use(trace, geometryFeedback, rg::Access::ComputeShaderReadWrite);
+	}
 	const uint32_t groupsX =
 			(width + TEXTURE_FEEDBACK_STRIDE * kGroupSize - 1) / (TEXTURE_FEEDBACK_STRIDE * kGroupSize);
 	const uint32_t groupsY =
@@ -94,9 +126,24 @@ void TextureFeedbackPass::AddPasses(FrameGraph &frame)
 			});
 	frame.AddPass(std::move(trace));
 
-	frame.AddPass(rg::Pass::Copy("TextureFeedback/Readback")
-						  .Reads(feedback)
-						  .Writes(readback)
-						  .Executes([feedback, readback, bytes](rg::PassContext &ctx)
-									{ ctx.rc.CopyBufferRegion(ctx.Get(readback), 0, ctx.Get(feedback), 0, bytes); }));
+	if (textures)
+	{
+		frame.AddPass(rg::Pass::Copy("TextureFeedback/Readback")
+							  .Reads(feedback)
+							  .Writes(readback)
+							  .Executes([feedback, readback, bytes](rg::PassContext &ctx)
+										{ ctx.rc.CopyBufferRegion(ctx.Get(readback), 0, ctx.Get(feedback), 0, bytes); }));
+	}
+	if (geometry)
+	{
+		frame.AddPass(rg::Pass::Copy("ClusterLod/Feedback readback")
+							  .Reads(geometryFeedback)
+							  .Writes(geometryReadback)
+							  .Executes(
+									  [geometryFeedback, geometryReadback, geometryBytes](rg::PassContext &ctx)
+									  {
+										  ctx.rc.CopyBufferRegion(
+												  ctx.Get(geometryReadback), 0, ctx.Get(geometryFeedback), 0, geometryBytes);
+									  }));
+	}
 }

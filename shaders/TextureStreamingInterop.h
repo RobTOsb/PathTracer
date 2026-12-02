@@ -7,7 +7,7 @@
 #endif
 
 // The feedback pass traces one pixel of each tile this wide per frame, so it covers the screen every stride^2 frames.
-#define TEXTURE_FEEDBACK_STRIDE 4u
+#define TEXTURE_FEEDBACK_STRIDE 4u // at most 4: the pattern has two bits per axis
 
 // A material's finest texture footprint (log2 of its width in UV units) as a feedback value: 1 + (OFFSET - lod) * SCALE,
 // so larger is finer and 0 is unseen, and the shader keeps the finest with InterlockedMax.
@@ -22,10 +22,14 @@ struct TextureFeedbackConstants
 	float3 right; // the camera's right times tan(fovX / 2)
 	uint size; // the output in pixels, width | height << 16
 	float3 up; // the camera's up times tan(fovY / 2)
-	uint pattern; // this frame's pixel in each tile, x | y << 8
+	// This frame's pixel in each tile, x | y << 2, and from bit 4 the geometry streamer's feedback buffer (RWStructuredBuffer
+	// <uint>, ClusterLodInterop.h's counters then two uints per group) plus 1, or 0 without cluster LODs.
+	uint pattern;
 	float3 front;
-	uint feedbackHandle; // RWStructuredBuffer<uint>, one value per material
+	uint feedbackHandle; // RWStructuredBuffer<uint>, one value per material, or TEXTURE_FEEDBACK_NONE
 };
+
+#define TEXTURE_FEEDBACK_NONE 0xFFFFFFFFu
 
 #ifdef __cplusplus
 static_assert(sizeof(TextureFeedbackConstants) == 16 * 4, "TextureFeedbackConstants must fit the root constants");

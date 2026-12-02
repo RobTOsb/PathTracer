@@ -43,10 +43,13 @@
 //     nodes.
 // 30: TRANSMISSION_TEXTURED_TINT in GpuMaterial's transmission flags (the bit was the old baked pass-through flag).
 //     The patterned pane guides that read it are gone; the bit is left in version 30 caches, unread.
-// 31: each texture is a DDS image (header, then its mips) that TextureStreamer streams from; specular textures remapped.
-// 32: morph targets (Animation::MorphSet, MorphTarget, MorphDelta tables, weights channels); SkinnedPrimitive may have
+// 31: each texture is a DDS image (header, then its mips) that TextureStreamer streams from; specular textures
+// remapped. 32: morph targets (Animation::MorphSet, MorphTarget, MorphDelta tables, weights channels); SkinnedPrimitive
+// may have
 //     no skin, Channel has a component count.
-constexpr uint32_t kSceneCacheVersion = 32;
+// 33: cluster LOD hierarchies of the large static primitives (ClusterLod::Tables), their clusters' indices appended to
+//     the index stream.
+constexpr uint32_t kSceneCacheVersion = 33;
 
 struct SceneCacheTexture
 {

@@ -196,8 +196,11 @@ const PathTracerPass::Pipeline *PathTracerPass::GetPipeline(bool shaderExecution
 {
 	// The reference and the real-time pipelines both stay once made, so switching between them only compiles the first
 	// time.
-	Pipeline &pipeline = pipelines_[reference_ ? 1 : 0][shaderExecutionReordering ? 1 : 0][atmosphere ? 1 : 0]
-								   [inlineShadows ? 1 : 0][opacityMicromaps ? 1 : 0][psr ? 1 : 0][sgLightTree ? 1 : 0];
+	// Clustered geometry costs traversal a little, so only scenes tracing cluster LODs have it.
+	const bool clustered = scene_.HasClusteredGeometry();
+	Pipeline &pipeline =
+			pipelines_[reference_ ? 1 : 0][shaderExecutionReordering ? 1 : 0][atmosphere ? 1 : 0][inlineShadows ? 1 : 0]
+					  [opacityMicromaps ? 1 : 0][psr ? 1 : 0][sgLightTree ? 1 : 0][clustered ? 1 : 0];
 	if (pipeline.pipeline == InvalidPipelineHandle)
 	{
 		pipeline = CreatePipeline(shaderExecutionReordering,
@@ -205,7 +208,8 @@ const PathTracerPass::Pipeline *PathTracerPass::GetPipeline(bool shaderExecution
 								  inlineShadows,
 								  opacityMicromaps,
 								  psr,
-								  sgLightTree);
+								  sgLightTree,
+								  clustered);
 	}
 	return pipeline.pipeline != InvalidPipelineHandle ? &pipeline : nullptr;
 }
@@ -215,7 +219,8 @@ PathTracerPass::Pipeline PathTracerPass::CreatePipeline(bool shaderExecutionReor
 														bool inlineShadows,
 														bool opacityMicromaps,
 														bool psr,
-														bool sgLightTree) const
+														bool sgLightTree,
+														bool clusteredGeometry) const
 {
 	RaytracingPipelineDesc desc = {};
 	desc.exports = { "RayGen", "PhotonRayGen", "FlareRayGen", "Miss", "ClosestHit", "AnyHit" };
@@ -265,6 +270,13 @@ PathTracerPass::Pipeline PathTracerPass::CreatePipeline(bool shaderExecutionReor
 		desc.defines.push_back("OPACITY_MICROMAPS");
 		desc.profile = "lib_6_9";
 		desc.allowOpacityMicromaps = true;
+	}
+	if (clusteredGeometry)
+	{
+		// The ray query flag for the cluster acceleration structures is Shader Model 6.9 too.
+		desc.defines.push_back("CLUSTERED_GEOMETRY");
+		desc.profile = "lib_6_9";
+		desc.allowClusteredGeometry = true;
 	}
 
 	Pipeline result;

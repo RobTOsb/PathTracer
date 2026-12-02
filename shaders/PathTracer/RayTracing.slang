@@ -158,20 +158,32 @@ float3 SmoothReflectionOrigin(HitInfo hit, float3 wo, float3 L)
 // their hits are already about as coherent as reordering would make them.
 static const uint SER_START_BOUNCE = 1;
 
-#ifdef OPACITY_MICROMAPS
-// Ray queries that may meet opacity micromaps need RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS, which Slang's
-// RayQuery has no template parameter for. Calling this (anywhere in the program) puts a prelude in the
-// generated HLSL that turns every RayQuery<flags> into RayQuery<flags, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS>.
-// Shader model 6.9.
-void AllowOpacityMicromapsInRayQueries()
+#if defined(OPACITY_MICROMAPS) || defined(CLUSTERED_GEOMETRY)
+// Ray queries that may meet opacity micromaps need RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS, and those that may meet
+// cluster acceleration structures (the cluster LODs) RAYQUERY_FLAG_ALLOW_CLUSTERED_GEOMETRY (0x2, which the headers may
+// not name yet), and Slang's RayQuery has no template parameter for them. Calling this (anywhere in the program) puts a
+// prelude in the generated HLSL that turns every RayQuery<flags> into RayQuery<flags, those flags>. Shader model 6.9.
+void AllowSceneGeometryInRayQueries()
 {
     __target_switch
     {
     case hlsl:
+#if defined(OPACITY_MICROMAPS) && defined(CLUSTERED_GEOMETRY)
         __requirePrelude(R"(
-template<uint RayFlags> using RayQueryAllowingOpacityMicromaps = RayQuery<RayFlags, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS>;
-#define RayQuery RayQueryAllowingOpacityMicromaps
+template<uint RayFlags> using RayQueryAllowingSceneGeometry = RayQuery<RayFlags, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS | 0x2>;
+#define RayQuery RayQueryAllowingSceneGeometry
 )");
+#elif defined(OPACITY_MICROMAPS)
+        __requirePrelude(R"(
+template<uint RayFlags> using RayQueryAllowingSceneGeometry = RayQuery<RayFlags, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS>;
+#define RayQuery RayQueryAllowingSceneGeometry
+)");
+#else
+        __requirePrelude(R"(
+template<uint RayFlags> using RayQueryAllowingSceneGeometry = RayQuery<RayFlags, 0x2>;
+#define RayQuery RayQueryAllowingSceneGeometry
+)");
+#endif
         __intrinsic_asm "";
     }
 }

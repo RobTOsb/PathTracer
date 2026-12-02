@@ -67,7 +67,7 @@ static float QueryDisplayPeakNits(void *hwnd)
 }
 
 //constexpr const char *kDefaultScenePath = "h:\\AMD-GI1\\assets\\EmissiveMeshes\\EmissiveMeshes.glb";
-//constexpr const char *kDefaultScenePath = "h:\\Intelsponza\\glTF\\Intelsponza.gltf";
+constexpr const char *kDefaultScenePath = "h:\\Intelsponza\\glTF\\Intelsponza.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\gltf-research-scenes\\scenes\\crown\\gltf\\crown_extended.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\glTF-Sample-Assets\\Models\\MetalRoughSpheres\\glTF-Binary\\MetalRoughSpheres.glb";
 //constexpr const char *kDefaultScenePath = "H:\\bistro_roughmetal.glb";
@@ -84,7 +84,7 @@ static float QueryDisplayPeakNits(void *hwnd)
 //constexpr const char *kDefaultScenePath = "h:\\AncientCathedral.glb";
 //constexpr const char *kDefaultScenePath = "h:\\DarkFantasyChurch.glb";
 //constexpr const char *kDefaultScenePath = "h:\\SubwayStation.glb";
-constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor_Full.gltf";
+//constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor_Full.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\DirtyGlass.glb";
 //constexpr const char *kDefaultScenePath = "H:\\PineForest\\PineForest.gltf";
 
@@ -450,7 +450,8 @@ int Run(const char *scenePath)
 	auto renderer = std::make_unique<Renderer>(renderContext.get(), streamline, gpuScene, camera, settings, graph);
 	// What the camera sees, for the texture streamer's next loads. Every render mode has it, so it is built once.
 	TextureStreamer &textureStreamer = gpuScene.GetTextureStreamer();
-	TextureFeedbackPass textureFeedback(renderContext.get(), gpuScene, textureStreamer, camera, settings);
+	TextureFeedbackPass textureFeedback(
+			renderContext.get(), gpuScene, textureStreamer, gpuScene.GetGeometryStreamer(), camera, settings);
 
 	const std::vector<FlashingBunny> bunnies = FindBunnies(scenePath, gpuScene);
 	settings.lights.bunnyCount = static_cast<uint32_t>(bunnies.size());
@@ -500,6 +501,15 @@ int Run(const char *scenePath)
 		if (settings.streaming.loads + settings.streaming.evictions > 0)
 		{
 			++settings.reference.restartCount; // the reference sums the textures as they now are
+		}
+		// The cluster LODs' CLASes the same way: what the LOD selection asked for, and what nothing used for a while.
+		{
+			CPU_SCOPE("Geometry streaming");
+			gpuScene.UpdateGeometryStreaming(settings.geometry);
+		}
+		if (settings.geometry.loads + settings.geometry.evictions > 0)
+		{
+			++settings.reference.restartCount; // the reference sums the geometry as it now is
 		}
 
 		// The UI first, so that the settings it changes hold still while the frame is recorded and while the graph
@@ -739,6 +749,27 @@ int Run(const char *scenePath)
 			logi("Rebuilt the acceleration structures with {} TLASes in {:.2f} s",
 				 gpuScene.IsPartitionedTLAS() ? "partitioned" : "ordinary",
 				 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+		}
+		if (gpuScene.ClusterLodSettingsChanged(settings.geometry))
+		{
+			// The pool, the selection's buffers and the cluster BLASes are sized by these; the old ones may still be
+			// traced by frames in flight.
+			renderContext->WaitForGPUIdle();
+			const auto start = std::chrono::steady_clock::now();
+			gpuScene.SetClusterLod(settings.geometry);
+			++settings.reference.restartCount;
+			logi("Rebuilt the acceleration structures {} cluster LODs in {:.2f} s",
+				 gpuScene.IsClusterLodActive() ? "with" : "without",
+				 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+		}
+		// The view the LODs are chosen for; frozen, they stay as they were chosen, to look around them.
+		if (!settings.geometry.freeze)
+		{
+			gpuScene.SetClusterLodView(camera.GetPosition(),
+									   camera.GetFovY(),
+									   renderContext->GetWindowHeight(),
+									   camera.GetNearZ(),
+									   settings.geometry.errorPixels);
 		}
 
 		profiler.BeginScope("Record graph");

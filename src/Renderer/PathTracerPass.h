@@ -176,7 +176,8 @@ private:
 							bool inlineShadows,
 							bool opacityMicromaps,
 							bool psr,
-							bool sgLightTree) const;
+							bool sgLightTree,
+							bool clusteredGeometry) const;
 	ResourceHandle CreateTarget(Format format, const char *debugName) const;
 	// The render-resolution targets the paths read back the next frame, DLSS-RR only.
 	void CreateHistoryTargets();
@@ -193,7 +194,7 @@ private:
 
 	// Indexed by the reference, shaderExecutionReordering, atmosphere, inline shadows, opacity micromaps, primary
 	// surface replacement, then the SG light tree.
-	Pipeline pipelines_[2][2][2][2][2][2][2];
+	Pipeline pipelines_[2][2][2][2][2][2][2][2]; // the last: the scene traces cluster LODs
 	bool serSupported_ = false;
 	bool serFailed_ = false; // the SER pipeline did not compile, so stay on the plain one
 	bool ommFailed_ = false; // the opacity micromap pipeline did not compile, so trace without them

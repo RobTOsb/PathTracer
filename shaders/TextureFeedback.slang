@@ -1,10 +1,9 @@
-// Texture streaming feedback, run by TextureFeedbackPass: a camera ray through one pixel of each tile, followed
-// through mirrors and glass, keeps each material's finest texture footprint for TextureStreamer to read back.
 import PathTracer.Resources;
 import PathTracer.Math;
 import PathTracer.Geometry;
 import PathTracer.Materials;
 #include "TextureStreamingInterop.h"
+#include "ClusterLodInterop.h"
 
 ConstantBuffer<TextureFeedbackConstants> g_PushConstants : register(b1);
 
@@ -18,7 +17,8 @@ void TextureFeedback(uint3 id: SV_DispatchThreadID)
 {
     TextureFeedbackConstants c = g_PushConstants;
     uint2 size = uint2(c.size & 0xFFFF, c.size >> 16);
-    uint2 pixel = id.xy * TEXTURE_FEEDBACK_STRIDE + uint2(c.pattern & 0xFF, c.pattern >> 8);
+    uint2 pixel = id.xy * TEXTURE_FEEDBACK_STRIDE + uint2(c.pattern & 3, (c.pattern >> 2) & 3);
+    uint geometryFeedbackHandle = c.pattern >> 4; // plus 1, 0 for none
     if (any(pixel >= size))
         return;
 
@@ -29,7 +29,6 @@ void TextureFeedback(uint3 id: SV_DispatchThreadID)
     ray.TMin = 0.0;
     ray.TMax = FLT_MAX;
 
-    RWStructuredBuffer<uint> feedback = ResourceDescriptorHeap[c.feedbackHandle];
     float distance = 0.0; // along the chain so far, over which the pixel's cone grows
     for (uint segment = 0; segment < kMaxSegments; ++segment)
     {
@@ -59,11 +58,23 @@ void TextureFeedback(uint3 id: SV_DispatchThreadID)
         float4 gradients = RayConeUvGradients(e1, e2, n, g_Vertices[tri.x].texCoord, g_Vertices[tri.y].texCoord,
                                               g_Vertices[tri.z].texCoord, ray.Direction);
         distance += query.CommittedRayT();
-        float2 axes = float2(length(gradients.xy), length(gradients.zw)) * (c.pixelSpread * distance);
-        float uvLod = log2(max(min(axes.x, axes.y), max(axes.x, axes.y) / kMaxAnisotropy));
-        uint value = uint(clamp((TEXTURE_FEEDBACK_LOD_OFFSET - uvLod) * TEXTURE_FEEDBACK_LOD_SCALE, 0.0, 65535.0)) + 1;
-        if (value > feedback[prim.materialIndex]) // most rays on a large surface then skip the contended atomic
-            InterlockedMax(feedback[prim.materialIndex], value);
+        if (c.feedbackHandle != TEXTURE_FEEDBACK_NONE)
+        {
+            RWStructuredBuffer<uint> feedback = ResourceDescriptorHeap[c.feedbackHandle];
+            float2 axes = float2(length(gradients.xy), length(gradients.zw)) * (c.pixelSpread * distance);
+            float uvLod = log2(max(min(axes.x, axes.y), max(axes.x, axes.y) / kMaxAnisotropy));
+            uint value = uint(clamp((TEXTURE_FEEDBACK_LOD_OFFSET - uvLod) * TEXTURE_FEEDBACK_LOD_SCALE, 0.0, 65535.0)) + 1;
+            if (value > feedback[prim.materialIndex]) // most rays on a large surface then skip the contended atomic
+                InterlockedMax(feedback[prim.materialIndex], value);
+        }
+        // A cluster LOD's row names its group (CLUSTER_LOD_ROW), which the camera sees.
+        if (geometryFeedbackHandle != 0 && prim.meshletCount == CLUSTER_LOD_ROW)
+        {
+            RWStructuredBuffer<uint> geometryFeedback = ResourceDescriptorHeap[geometryFeedbackHandle - 1];
+            uint flags = CLUSTER_LOD_COUNTER_COUNT + 2 * prim.meshletOffset;
+            if ((geometryFeedback[flags] & CLUSTER_LOD_FEEDBACK_SEEN) == 0)
+                InterlockedOr(geometryFeedback[flags], CLUSTER_LOD_FEEDBACK_SEEN);
+        }
 
         // Smooth surfaces and glass show what is past them sharply, so the ray goes on: reflected, or straight through.
         MaterialData material = LoadGpuMaterial(prim.materialIndex);

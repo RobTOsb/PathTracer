@@ -286,6 +286,37 @@ struct TextureStreamingSettings
 	float updateMs = 0.0f; // on the main thread
 };
 
+struct GeometryStreamingSettings
+{
+	bool clusterLod = true; // needs the partitioned TLAS; turning it off builds ordinary BLASes again
+	float errorPixels = 1.0f; // a cluster is fine enough while its simplification error covers at most this many pixels
+	int poolMB = 1024; // CLAS memory, the always-resident coarsest clusters included; applied by a rebuild
+	int maxSelectedThousands = 1024; // clusters drawn per frame over every instance; applied by a rebuild
+	int evictFrames = 120; // a group unused for this many frames gives its CLASes back
+	int maxBuildsPerFrame = 4096; // CLASes built per frame
+	bool freeze = false; // keep the chosen levels and loads as they are, to look around them
+	bool dropAll = false; // the UI sets it to drop every group back to the coarsest once
+
+	// What GeometryStreamer::Update and the last read back frame did, for the UI.
+	uint32_t geometries = 0;
+	uint32_t groups = 0;
+	uint32_t clusters = 0;
+	uint32_t residentGroups = 0;
+	uint32_t residentClusters = 0;
+	uint32_t coarsestClusters = 0;
+	uint32_t waitingGroups = 0; // asked for and not yet resident
+	uint32_t loads = 0; // groups made resident this frame
+	uint32_t evictions = 0;
+	uint32_t selectedClusters = 0; // drawn by the instances with BLASes of their own
+	uint32_t pairs = 0; // (instance, group) pairs tested
+	uint32_t ownBlases = 0; // instances with a BLAS of their own this frame; the rest use their geometry's coarsest
+	uint32_t instances = 0;
+	float poolMBUsed = 0.0f;
+	float poolMBTotal = 0.0f;
+	float blasMB = 0.0f; // the per frame cluster BLASes, every frame in flight
+	float updateMs = 0.0f;
+};
+
 // Everything the UI can tweak; passes read it every frame.
 struct RenderSettings
 {
@@ -301,6 +332,7 @@ struct RenderSettings
 	AtmosphereSettings atmosphere;
 	CloudSettings clouds;
 	TextureStreamingSettings streaming;
+	GeometryStreamingSettings geometry;
 
 	float3 skyColour = { 0.45f, 0.65f, 1.0f };
 	float skyIntensity = 1.0f;

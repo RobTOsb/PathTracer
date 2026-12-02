@@ -1144,8 +1144,8 @@ void FogGuides(inout PrimaryGuides guides, float3 cameraOrigin)
 [shader("raygeneration")]
 void FlareRayGen()
 {
-#ifdef OPACITY_MICROMAPS
-    AllowOpacityMicromapsInRayQueries();
+#if defined(OPACITY_MICROMAPS) || defined(CLUSTERED_GEOMETRY)
+    AllowSceneGeometryInRayQueries();
 #endif
     uint index = DispatchRaysIndex().x;
     uint part = DispatchRaysIndex().y;
@@ -1191,8 +1191,8 @@ void FlareRayGen()
 [shader("raygeneration")]
 void PhotonRayGen()
 {
-#ifdef OPACITY_MICROMAPS
-    AllowOpacityMicromapsInRayQueries();
+#if defined(OPACITY_MICROMAPS) || defined(CLUSTERED_GEOMETRY)
+    AllowSceneGeometryInRayQueries();
 #endif
     uint index = DispatchRaysIndex().y * DispatchRaysDimensions().x + DispatchRaysIndex().x;
     if (index >= g_Frame.photons.photonCount)
@@ -1208,9 +1208,9 @@ void RayGen()
 {
     uint2 pixel = DispatchRaysIndex().xy;
     uint2 dims = DispatchRaysDimensions().xy;
-#ifdef OPACITY_MICROMAPS
-    // The shadow and subsurface ray queries meet the alpha-tested geometry's micromaps.
-    AllowOpacityMicromapsInRayQueries();
+#if defined(OPACITY_MICROMAPS) || defined(CLUSTERED_GEOMETRY)
+    // The shadow and subsurface ray queries meet the alpha-tested geometry's micromaps and the cluster LODs.
+    AllowSceneGeometryInRayQueries();
 #endif
 
 #ifdef REFERENCE

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Animation/AnimationData.h"
+#include "ClusterLod.h"
 #include "GPUScene.h"
 #include "RenderContext.h"
 
@@ -32,6 +33,8 @@ namespace Scene
 
 class SceneCacheWriter;
 class TextureStreamer;
+class GeometryStreamer;
+struct GeometryStreamingSettings;
 
 struct MaterialGeometryFlags
 {
@@ -103,6 +106,38 @@ public:
 	{
 		return partitionedTlas_;
 	}
+
+	// Cluster LOD (Scene/ClusterLod.h): the instances of the large static primitives trace a cut through their cluster
+	// hierarchy that a GPU pass chooses every frame by projected error, over the CLASes the geometry streamer keeps
+	// resident, each instance in a cluster BLAS of its own or its geometry's coarsest. It needs partitioned TLASes,
+	// whose instances it updates. SetClusterLod takes the settings that size its buffers (on, pool, selection), and
+	// rebuilds every BLAS and TLAS when they changed, with the GPU idle, like SetMergeInstances.
+	void SetClusterLod(const GeometryStreamingSettings &settings);
+	// Whether the current instance structures trace cluster LODs.
+	bool IsClusterLodActive() const
+	{
+		return lodActive_;
+	}
+	// Whether some TLAS instance references a cluster BLAS (with cluster LODs, or their coarsest without), which every
+	// pipeline tracing the scene has to allow.
+	bool HasClusteredGeometry() const
+	{
+		return lodClustered_;
+	}
+	// The pre-render step of the geometry streamer, while cluster LODs are traced: reads its feedback, evicts and
+	// chooses this frame's loads. Fills the settings' counters.
+	void UpdateGeometryStreaming(GeometryStreamingSettings &settings);
+	// The view the next AddAccelerationStructurePasses chooses the LODs for, and the error in pixels allowed.
+	void SetClusterLodView(const float3 &position, float fovY, uint32_t heightPixels, float nearZ, float errorPixels);
+	GeometryStreamer &GetGeometryStreamer()
+	{
+		return *geometryStreamer_;
+	}
+	// Whether SetClusterLod would build the instance structures again for these settings.
+	bool ClusterLodSettingsChanged(const GeometryStreamingSettings &settings) const;
+	// For a pass that traces the current TLAS (and, with previous, the last frame's): the cluster BLASes and CLASes the
+	// LOD instances reference, which the frame builds. UseForTracing does this for its passes.
+	void UseClusterLodStructures(rg::Pass &pass, FrameGraph &frame, bool previous, rg::Access access) const;
 
 	// The scene's glTF animations and skins, with the vertices the skins deform, as tables for an
 	// Animation::AnimationSystem. Valid until the scene loads again.
@@ -623,14 +658,41 @@ private:
 		float3 lo;
 		float3 hi;
 	};
+	// blasAddresses, per instance (or empty): a cluster BLAS by address for the LOD instances, whose writes then
+	// take their bounds as explicit bounds, else 0.
 	bool BuildPartitionedTLASes(std::span<const TLASInstanceRef> tlasRefs,
 								std::span<const uint8_t> moving,
 								std::span<const TLASInstanceBounds> bounds,
-								const std::vector<TLASInstance> *kinds[3]);
+								const std::vector<TLASInstance> *kinds[3],
+								std::span<const uint64_t> blasAddresses);
 	void DestroyPartitionedTLASState();
 	// The partitioned TLASes' part of AddAccelerationStructurePasses: the moving instances' writes for a new pose,
 	// then the in-place builds of the set.
 	void AddPartitionedTLASPasses(FrameGraph &frame, bool rebuild, bool rebuildSkins, bool skinned);
+
+	// Cluster LOD (RenderGPUSceneClusterLod.cpp). BuildClusterLods makes the hierarchies of the staged primitives.
+	void BuildClusterLods();
+	// One TLAS instance that traces its primitive's cluster LODs.
+	struct LodTlasInstance
+	{
+		uint32_t tlasInstance; // its slot in the partitioned TLASes
+		uint32_t geometry; // into clusterLod_.geometries
+		uint32_t dynamicInstance; // UINT32_MAX for a still one
+		uint32_t mover; // its write in each region of ptlasWrites_, UINT32_MAX for a still one
+		float transform[12]; // where it was built
+		float3 boundsMin; // object space
+		float3 boundsMax;
+	};
+	// Starts the geometry streamer over the geometries some instance traces; false, with nothing recorded, if refused.
+	bool StartGeometryStreaming();
+	// The GPU state of the LOD instances, after the partitioned TLASes and dynamicTransforms_ are made.
+	void CreateClusterLodState(std::span<const LodTlasInstance> instances);
+	void DestroyClusterLodState();
+	// The LOD selection and the cluster BLAS builds; then, in the TLAS update pass, UseClusterLodUpdate's resources
+	// and ApplyClusterLodUpdate, which moves every LOD instance to this frame's BLAS.
+	void AddClusterLodPasses(FrameGraph &frame);
+	void UseClusterLodUpdate(rg::Pass &pass, FrameGraph &frame) const;
+	void ApplyClusterLodUpdate(RenderContext &rc, const AccelerationStructureHandle (&tlases)[3]) const;
 	// The dynamic instances' pose to the GPU: last frame's into the previous transforms, then this frame's, if new, from
 	// its upload into dynamicTransforms_.
 	void AddPoseUploadPasses(FrameGraph &frame);
@@ -988,5 +1050,44 @@ private:
 
 	GeometryStats geometryStats_;
 	uint32_t opacityMicromapCount_ = 0; // ommMicromaps_.size() before BuildAccelerationStructures released them
+
+	// Cluster LOD. The tables stay for the life of the scene; the streamer and the buffers below follow the instance
+	// structures. The streamer may be started while lodActive_ is off, when the partitioned TLASes were refused after
+	// it recorded its first builds: it then stays idle until the next DestroyInstanceStructures.
+	ClusterLod::Tables clusterLod_;
+	std::unique_ptr<GeometryStreamer> geometryStreamer_;
+	bool useClusterLod_ = true;
+	int lodPoolMB_ = 1024;
+	int lodMaxSelectedThousands_ = 1024;
+	int lodMaxBuildsPerFrame_ = 4096;
+	bool lodActive_ = false;
+	bool lodClustered_ = false;
+	uint32_t lodInstanceCount_ = 0;
+	uint32_t lodTaskCount_ = 0;
+	uint32_t lodMaxSelected_ = 0;
+	uint32_t lodMaxPerBlas_ = 0;
+	ClusterBLASLimits lodBlasLimits_;
+	ResourceHandle lodHandles_ = InvalidResourceHandle; // the CLUSTER_LOD_HANDLE_* and CLUSTER_LOD_VALUE_* table
+	ResourceHandle lodGeometries_ = InvalidResourceHandle;
+	ResourceHandle lodGroups_ = InvalidResourceHandle;
+	ResourceHandle lodClusters_ = InvalidResourceHandle;
+	ResourceHandle lodNodes_ = InvalidResourceHandle;
+	ResourceHandle lodInstances_ = InvalidResourceHandle;
+	ResourceHandle lodTasks_ = InvalidResourceHandle;
+	ResourceHandle lodPairs_ = InvalidResourceHandle;
+	ResourceHandle lodSelected_ = InvalidResourceHandle;
+	ResourceHandle lodStates_ = InvalidResourceHandle;
+	ResourceHandle lodReferences_ = InvalidResourceHandle;
+	ResourceHandle lodBlasArgs_ = InvalidResourceHandle;
+	ResourceHandle lodPtlasArgs_ = InvalidResourceHandle;
+	ResourceHandle lodPtlasOps_ = InvalidResourceHandle; // the UPDATE_INSTANCE operation, then its count
+	ResourceHandle lodScratch_ = InvalidResourceHandle;
+	std::vector<ResourceHandle> lodBlases_; // per TLAS set, the cluster BLASes its frame builds
+	std::vector<ResourceHandle> lodBlasAddresses_; // per TLAS set, their addresses (uint2 per BLAS argument)
+	uint64_t lodBlasBytes_ = 0; // lodBlases_ together
+	PipelineHandle lodPipelines_[7] = {};
+	float3 lodCamera_ = { 0.0f, 0.0f, 0.0f };
+	float lodErrorScale_ = 1.0f;
+	float lodMinDistance_ = 0.01f;
 	std::string name_;
 };

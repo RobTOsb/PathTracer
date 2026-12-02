@@ -473,6 +473,24 @@ namespace
 		}
 		ImGui::EndTable();
 	}
+	// A slider whose value only reaches value when it is let go (or typed in), for settings that rebuild the
+	// acceleration structures, which dragging would otherwise do at every step.
+	bool SliderIntOnRelease(const char *label, int &value, int lo, int hi, const char *format, ImGuiSliderFlags flags = 0)
+	{
+		ImGuiStorage *storage = ImGui::GetStateStorage();
+		const ImGuiID pendingKey = ImGui::GetID(label);
+		const ImGuiID heldKey = pendingKey ^ 0x5bd1e995u;
+		int pending = storage->GetBool(heldKey, false) ? storage->GetInt(pendingKey, value) : value;
+		ImGui::SliderInt(label, &pending, lo, hi, format, flags);
+		storage->SetInt(pendingKey, pending);
+		storage->SetBool(heldKey, ImGui::IsItemActive());
+		if (ImGui::IsItemDeactivatedAfterEdit() && pending != value)
+		{
+			value = pending;
+			return true;
+		}
+		return false;
+	}
 } // namespace
 
 ImGuiPass::ImGuiPass(RenderSettings &settings,
@@ -1709,6 +1727,75 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		if (ImGui::Button("Drop all to lowest mips"))
 		{
 			streaming.dropAll = true;
+		}
+	}
+
+	if (ImGui::CollapsingHeader("Cluster LOD"))
+	{
+		GeometryStreamingSettings &geometry = settings_.geometry;
+		const bool clustersSupported = renderContext->SupportsClusterAccelerationStructures();
+		ImGui::BeginDisabled(!clustersSupported || !settings_.partitionedTlas);
+		ImGui::Checkbox("Cluster LOD", &geometry.clusterLod);
+		ImGui::SetItemTooltip("Large static meshes trace a level of detail chosen per cluster of triangles every frame "
+							  "by how large its simplification error looks from the camera, over cluster acceleration "
+							  "structures streamed into a pool. Deforming, emissive and opacity micromapped meshes "
+							  "stay at full detail. Rebuilds every BLAS and TLAS when changed");
+		ImGui::EndDisabled();
+		if (!clustersSupported)
+		{
+			ImGui::TextDisabled("Cluster LOD needs the D3D12 raytracing preview's cluster acceleration structures and Shader Model 6.10");
+		}
+		else if (!settings_.partitionedTlas)
+		{
+			ImGui::TextDisabled("Cluster LOD needs the partitioned TLAS");
+		}
+		ImGui::Text("%u instance(s) of %u mesh(es): %u of %u cluster groups resident, %u waiting",
+					geometry.instances,
+					geometry.geometries,
+					geometry.residentGroups,
+					geometry.groups,
+					geometry.waitingGroups);
+		ImGui::Text("%u of %u clusters resident (%u always), pool %.0f / %.0f MB, cluster BLASes %.0f MB",
+					geometry.residentClusters,
+					geometry.clusters,
+					geometry.coarsestClusters,
+					geometry.poolMBUsed,
+					geometry.poolMBTotal,
+					geometry.blasMB);
+		ImGui::Text("Last frame: %u load(s), %u eviction(s); %u clusters in %u BLAS(es), %u group tests; update %.2f ms",
+					geometry.loads,
+					geometry.evictions,
+					geometry.selectedClusters,
+					geometry.ownBlases,
+					geometry.pairs,
+					geometry.updateMs);
+		ImGui::SliderFloat("Error", &geometry.errorPixels, 0.25f, 16.0f, "%.2f px", ImGuiSliderFlags_Logarithmic);
+		ImGui::SetItemTooltip("How far, in output pixels, a cluster's simplified surface may stray from the full "
+							  "detail mesh: larger traces coarser clusters, from nearer");
+		SliderIntOnRelease("Pool", geometry.poolMB, 64, 16384, "%d MB", ImGuiSliderFlags_Logarithmic);
+		ImGui::SetItemTooltip("GPU memory for the cluster acceleration structures, the always-resident coarsest "
+							  "ones included. Rebuilds every BLAS and TLAS when let go");
+		ImGui::SliderInt("Evict after##ClusterLod", &geometry.evictFrames, 1, 600, "%d frames");
+		ImGui::SetItemTooltip("A cluster group no instance has used for this long gives its memory back, the "
+							  "coarser groups it was made into standing in for it");
+		ImGui::SeparatorText("Debug##ClusterLod");
+		SliderIntOnRelease("Clusters per frame",
+						   geometry.maxSelectedThousands,
+						   64,
+						   16384,
+						   "%d thousand",
+						   ImGuiSliderFlags_Logarithmic);
+		ImGui::SetItemTooltip("The most clusters the instances finer than their coarsest trace together each frame; "
+							  "past it, instances fall back to their coarsest. Sizes the per-frame cluster BLASes. "
+							  "Rebuilds every BLAS and TLAS when let go");
+		SliderIntOnRelease("Builds per frame", geometry.maxBuildsPerFrame, 64, 65536, "%d", ImGuiSliderFlags_Logarithmic);
+		ImGui::SetItemTooltip("Cluster acceleration structures built per frame as groups load. Rebuilds every BLAS "
+							  "and TLAS when let go");
+		ImGui::Checkbox("Freeze##ClusterLod", &geometry.freeze);
+		ImGui::SetItemTooltip("Keep the chosen detail and the resident clusters as they are, to look around them");
+		if (ImGui::Button("Drop all to coarsest"))
+		{
+			geometry.dropAll = true;
 		}
 	}
 

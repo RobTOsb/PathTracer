@@ -5,6 +5,8 @@ add_executable(PathTracer
     main.cpp
     Streamline.cpp
     Scene/RenderGPUScene.cpp
+    Scene/ClusterLod.cpp
+    Scene/RenderGPUSceneClusterLod.cpp
     Scene/SceneCache.cpp
     Scene/LightTreeBuilder.cpp
     Renderer/Renderer.cpp
@@ -23,6 +25,7 @@ add_executable(PathTracer
     Renderer/TextureFeedbackPass.cpp
     Streaming/DDSFile.cpp
     Streaming/TextureStreamer.cpp
+    Streaming/GeometryStreamer.cpp
 )
 
 target_include_directories(PathTracer PRIVATE
@@ -47,6 +50,10 @@ target_link_libraries(PathTracer PRIVATE
     GLTFScene
     meshoptimizer
 )
+
+# meshoptimizer's clusterlod (demo/clusterlod.h) builds the cluster LOD hierarchies.
+get_target_property(MESHOPTIMIZER_SOURCE_DIR meshoptimizer SOURCE_DIR)
+target_include_directories(PathTracer PRIVATE ${MESHOPTIMIZER_SOURCE_DIR}/demo)
 
 d3d12_deploy_runtime_dlls(PathTracer)
 
