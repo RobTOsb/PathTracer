@@ -196,8 +196,10 @@ namespace
 	// Ghosts dimmer than this fraction of the brightest are left out.
 	constexpr float kMinGhostShare = 0.01f;
 
-	constexpr uint32_t kSunSamples = FLARE_MAX_SAMPLES;
-	constexpr uint32_t kEmitterSamples = 8;
+	constexpr uint32_t kSunSamples = 16;
+	// Enough that a tube or panel is covered end to end, for the flare's place in its middle and for its brightness
+	// as it is hidden.
+	constexpr uint32_t kEmitterSamples = FLARE_MAX_SAMPLES;
 	// LensFlare.slang's g_Args: the ghost and starburst draw arguments, then the light count.
 	constexpr uint32_t kArgsCount = 9;
 	// Half the height of the full-frame (36 x 24 mm) sensor the lens was designed for, in mm.
@@ -573,7 +575,7 @@ LensFlarePass::LensFlarePass(RenderContext *renderContext,
 	}
 	quadCapacity_ = static_cast<uint32_t>(totalQuads);
 
-	results_ = createBuffer(candidateCount_, sizeof(GpuFlareResult), "LensFlare_Results");
+	results_ = createBuffer(candidateCount_ * FLARE_RESULT_PARTS, sizeof(GpuFlareResult), "LensFlare_Results");
 	lights_ = createBuffer(FLARE_MAX_LIGHTS, sizeof(GpuFlareLight), "LensFlare_Lights");
 	args_ = createBuffer(kArgsCount, sizeof(uint32_t), "LensFlare_Args");
 	ghostVertices_ = createBuffer(instances * FLARE_GRID_VERTICES, sizeof(float4), "LensFlare_GhostVertices");
@@ -914,24 +916,30 @@ void LensFlarePass::BuildCandidates()
 		{
 			break;
 		}
+		// Stratified over the light's flux: sample k's stratum picks its triangle, and where in that triangle's share
+		// it falls is its first coordinate there, so a triangle's samples spread across it rather than bunching at one
+		// point. The second runs along the golden ratio. Over a uniform emitter they cover its area evenly, which
+		// FlareRayGen's direction, the mean of them all, relies on to find the light's middle.
 		const uint32_t first = static_cast<uint32_t>(samples.size());
 		for (uint32_t k = 0; k < kEmitterSamples; ++k)
 		{
 			const double target = (k + 0.5) / kEmitterSamples * emitter.total;
-			double sum = 0.0;
+			double before = 0.0;
 			size_t triangle = 0;
 			for (; triangle + 1 < emitter.flux.size(); ++triangle)
 			{
-				sum += emitter.flux[triangle];
-				if (sum >= target)
+				if (before + emitter.flux[triangle] >= target)
 				{
 					break;
 				}
+				before += emitter.flux[triangle];
 			}
 			const double probability = emitter.flux[triangle] / emitter.total;
+			const float within =
+					std::clamp(static_cast<float>((target - before) / emitter.flux[triangle]), 0.0f, 0.999999f);
 			samples.push_back({ emitter.lights[triangle],
 								static_cast<float>(1.0 / (kEmitterSamples * probability)),
-								float2(Frac(0.5f + k * 0.7548776662f), Frac(0.5f + k * 0.5698402910f)) });
+								float2(within, Frac(0.5f + k * 0.6180339887f)) });
 		}
 		endCandidate(first);
 	}

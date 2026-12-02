@@ -46,6 +46,7 @@ static const uint PHOTON_NO_RECEIVER = kPhotonNoReceiver;
 static const float PHOTON_HIT_SCALE = kPhotonHitScale;
 static const uint kFlareSunLight = FLARE_SUN_LIGHT;
 static const uint kFlareMaxSamples = FLARE_MAX_SAMPLES;
+static const uint kFlareResultParts = FLARE_RESULT_PARTS;
 
 ConstantBuffer<FrameConstants> g_Frame : register(b0);
 RaytracingAccelerationStructure g_Scene : register(t0);

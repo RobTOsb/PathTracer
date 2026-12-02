@@ -198,7 +198,8 @@ struct FrameConstants
 	float skySelectProbability;
 
 	// Lens flare (LensFlarePass): FlareRayGen measures flareCandidateCount candidate lights at the camera, reading
-	// GpuFlareCandidate and GpuFlareSample (SRVs) and writing GpuFlareResult (a UAV), all descriptor heap indices.
+	// GpuFlareCandidate and GpuFlareSample (SRVs) and writing FLARE_RESULT_PARTS GpuFlareResults each (a UAV), all
+	// descriptor heap indices.
 	uint flareCandidates;
 	uint flareSamples;
 	uint flareResults;
@@ -226,7 +227,10 @@ struct FrameConstants
 // brightest few, traces a grid of rays from each through a lens prescription for every two-reflection ghost, and
 // rasterises the grids, with the aperture's diffraction starburst on top.
 #define FLARE_MAX_CANDIDATES 4096
-#define FLARE_MAX_SAMPLES 16 // shadow rays per candidate
+#define FLARE_MAX_SAMPLES 32 // shadow rays per candidate
+// FlareRayGen threads per candidate, each tracing every FLARE_RESULT_PARTS-th of its samples into its own
+// GpuFlareResult (candidate * FLARE_RESULT_PARTS + part), so that no thread traces many rays one after another.
+#define FLARE_RESULT_PARTS 4
 #define FLARE_MAX_LIGHTS 16
 #define FLARE_MAX_SURFACES 40
 #define FLARE_MAX_GHOSTS 64
@@ -257,8 +261,9 @@ struct GpuFlareSample
 	float2 u;
 };
 
-// FlareRayGen's measurement of a candidate: irradiance.rgb at the camera through the scene, and direction.xyz the
-// directions of its visible samples weighted by their luminance (zero when nothing is seen).
+// FlareRayGen's measurement of a candidate, in FLARE_RESULT_PARTS parts to be summed: irradiance.rgb at the camera
+// through the scene, and direction.xyz the sum of the directions of all its samples, seen or not, so the flare sits
+// in the middle of the whole light and moves with it.
 struct GpuFlareResult
 {
 	float4 direction;

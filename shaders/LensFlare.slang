@@ -82,11 +82,24 @@ float WavelengthScale(uint channel, float strength)
 groupshared uint2 gs_keys[FLARE_SELECT_GROUP]; // (exposed luminance bits, candidate), unused = (0, kNoCandidate)
 groupshared uint gs_count;
 
+// A candidate's measurement: the sum of FlareRayGen's parts.
+GpuFlareResult ReadResult(uint index)
+{
+    GpuFlareResult result = (GpuFlareResult)0;
+    for (uint part = 0; part < FLARE_RESULT_PARTS; ++part)
+    {
+        GpuFlareResult partial = g_Results[index * FLARE_RESULT_PARTS + part];
+        result.direction += partial.direction;
+        result.irradiance += partial.irradiance;
+    }
+    return result;
+}
+
 // Whether the candidate can flare this frame: lit, in front of the camera, at most half a screen off its edges, and
 // at least as bright as the threshold once exposed.
 bool MeasureCandidate(uint index, float exposure, out float score, out float3 view)
 {
-    GpuFlareResult result = g_Results[index];
+    GpuFlareResult result = ReadResult(index);
     score = Luminance(result.irradiance.rgb) * exposure;
     view = float3(0.0, 0.0, 0.0);
     float3 dir = result.direction.xyz;
@@ -168,7 +181,7 @@ void Select(uint thread : SV_GroupIndex)
         float compressed = g_Constants.threshold > 0.0
                                ? pow(max(score / g_Constants.threshold, 1.0), g_Constants.compression - 1.0)
                                : 1.0;
-        light.irradiance = g_Results[index].irradiance.rgb * fade * compressed;
+        light.irradiance = ReadResult(index).irradiance.rgb * fade * compressed;
         light.exposedLuminance = score * fade * compressed;
         g_Lights[thread] = light;
     }

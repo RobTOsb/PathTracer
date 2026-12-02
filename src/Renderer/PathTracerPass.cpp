@@ -800,7 +800,7 @@ rg::ResourceId PathTracerPass::AddPasses(FrameGraph &frame)
 				{
 					writeConstants(ctx.rc);
 					BindRaytracing(ctx, *pipeline, constantBuffer, atmosphere);
-					ctx.rc.DispatchRays(pipeline->flareShaderTable, count, 1, 1);
+					ctx.rc.DispatchRays(pipeline->flareShaderTable, count, FLARE_RESULT_PARTS, 1);
 				})));
 	}
 

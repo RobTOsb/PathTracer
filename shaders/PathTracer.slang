@@ -1134,10 +1134,13 @@ void FogGuides(inout PrimaryGuides guides, float3 cameraOrigin)
 
 // Entry points
 
-// Lens flare (LensFlarePass): one candidate light per thread, its irradiance at the camera measured with the same
-// shadow rays as next event estimation, so glass bulbs, alpha-tested leaves and clouds dim it as they dim the light
-// it casts. The samples are fixed (GpuFlareSample), so a still view gives the same result every frame. The direction
-// is the luminance-weighted mean of the visible samples', following the part of a large light that can be seen.
+// Lens flare (LensFlarePass): FLARE_RESULT_PARTS threads per candidate light (x the candidate, y the part), its
+// irradiance at the camera measured with the same shadow rays as next event estimation, so glass bulbs, alpha-tested
+// leaves and clouds dim it as they dim the light it casts. The samples are fixed (GpuFlareSample), so a still view
+// gives the same result every frame. The direction is the mean of all the samples', seen or not and facing the camera
+// or not: the middle of the whole light. Weighting by brightness put the flare on the facet of a tube or box facing
+// the camera most squarely; weighting by visibility made it jump each time a sample went behind something as the light
+// moved. The samples are fixed points on the light's triangles, so the flare moves with the light.
 [shader("raygeneration")]
 void FlareRayGen()
 {
@@ -1145,6 +1148,7 @@ void FlareRayGen()
     AllowOpacityMicromapsInRayQueries();
 #endif
     uint index = DispatchRaysIndex().x;
+    uint part = DispatchRaysIndex().y;
     if (index >= g_Frame.flareCandidateCount)
         return;
     StructuredBuffer<GpuFlareCandidate> candidates = ResourceDescriptorHeap[g_Frame.flareCandidates];
@@ -1156,7 +1160,7 @@ void FlareRayGen()
     float3 irradiance = float3(0.0, 0.0, 0.0);
     float3 direction = float3(0.0, 0.0, 0.0);
     uint count = min(candidate.sampleCount, kFlareMaxSamples);
-    for (uint s = 0; s < count; ++s)
+    for (uint s = part; s < count; s += kFlareResultParts)
     {
         GpuFlareSample sample = samples[candidate.firstSample + s];
         LightSample ls;
@@ -1169,18 +1173,17 @@ void FlareRayGen()
             ls = SampleBufferLight(g_Lights[sample.light], origin, sample.u);
             ls.radiance *= LightEmissionScale(sample.light);
         }
+        direction += ls.direction;
         if (ls.pdf <= 0.0 || all(ls.radiance <= 0.0))
             continue;
         float3 visibility = TraceShadowRay(origin, ls.direction, ls.distance);
-        float3 contribution = ls.radiance * visibility * (sample.weight / ls.pdf);
-        irradiance += contribution;
-        direction += ls.direction * dot(contribution, float3(0.2126, 0.7152, 0.0722));
+        irradiance += ls.radiance * visibility * (sample.weight / ls.pdf);
     }
 
     GpuFlareResult result;
     result.direction = float4(direction, 0.0);
     result.irradiance = float4(irradiance, 0.0);
-    results[index] = result;
+    results[index * kFlareResultParts + part] = result;
 }
 
 // Caustic photons from the sun's photon map into the photon records (PathTracer/Photons.slang), one per thread, rows of
