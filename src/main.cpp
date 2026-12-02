@@ -67,7 +67,7 @@ static float QueryDisplayPeakNits(void *hwnd)
 }
 
 //constexpr const char *kDefaultScenePath = "h:\\AMD-GI1\\assets\\EmissiveMeshes\\EmissiveMeshes.glb";
-constexpr const char *kDefaultScenePath = "h:\\Intelsponza\\glTF\\Intelsponza.gltf";
+//constexpr const char *kDefaultScenePath = "h:\\Intelsponza\\glTF\\Intelsponza.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\gltf-research-scenes\\scenes\\crown\\gltf\\crown_extended.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\glTF-Sample-Assets\\Models\\MetalRoughSpheres\\glTF-Binary\\MetalRoughSpheres.glb";
 //constexpr const char *kDefaultScenePath = "H:\\bistro_roughmetal.glb";
@@ -84,7 +84,7 @@ constexpr const char *kDefaultScenePath = "h:\\Intelsponza\\glTF\\Intelsponza.gl
 //constexpr const char *kDefaultScenePath = "h:\\AncientCathedral.glb";
 //constexpr const char *kDefaultScenePath = "h:\\DarkFantasyChurch.glb";
 //constexpr const char *kDefaultScenePath = "h:\\SubwayStation.glb";
-//constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor_Full.gltf";
+constexpr const char *kDefaultScenePath = "h:\\DerelictCorridor\\DerelictCorridor_Full.gltf";
 //constexpr const char *kDefaultScenePath = "h:\\DirtyGlass.glb";
 //constexpr const char *kDefaultScenePath = "H:\\PineForest\\PineForest.gltf";
 

@@ -343,6 +343,11 @@ namespace
 		}
 	}
 
+	// The timing tables scroll inside their panes with the header row held at the top; columns can be dragged wider.
+	constexpr ImGuiTableFlags kTimingTableFlags = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg |
+												  ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
+												  ImGuiTableFlags_BordersInnerV;
+
 	// The graph's pass timings, averaged over recent frames, in groups by the part of their names before '/': one row
 	// per group, opening to its passes.
 	void PassTimingTable(const std::vector<rg::PassTiming> &timings)
@@ -381,13 +386,14 @@ namespace
 			timed ? ImGui::Text("%6.2f", medianMs) : ImGui::TextUnformatted("     -");
 		};
 
-		if (!ImGui::BeginTable("Pass timings", 3, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg))
+		if (!ImGui::BeginTable("Pass timings", 3, kTimingTableFlags))
 		{
 			return;
 		}
 		ImGui::TableSetupColumn("GPU time", ImGuiTableColumnFlags_WidthStretch);
 		ImGui::TableSetupColumn("Avg ms");
 		ImGui::TableSetupColumn("Median ms");
+		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableHeadersRow();
 		for (const Group &group: groups)
 		{
@@ -454,7 +460,7 @@ namespace
 	// The main thread's scopes, as a tree in the order they first ran. Each pass's recording is inside Execute graph.
 	void CpuScopeTable(const CpuProfiler &profiler)
 	{
-		if (!ImGui::BeginTable("CPU timings", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg))
+		if (!ImGui::BeginTable("CPU timings", 4, kTimingTableFlags))
 		{
 			return;
 		}
@@ -462,6 +468,7 @@ namespace
 		ImGui::TableSetupColumn("Avg ms");
 		ImGui::TableSetupColumn("Median ms");
 		ImGui::TableSetupColumn("Max ms");
+		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableHeadersRow();
 		const std::vector<CpuProfiler::Scope> &scopes = profiler.GetScopes();
 		for (uint32_t i = 0; i < scopes.size(); ++i)
@@ -529,7 +536,7 @@ void ImGuiPass::AddPasses(FrameGraph &frame)
 
 void ImGuiPass::BuildFrameGenerationUI(bool reference)
 {
-	if (!ImGui::CollapsingHeader("DLSS Frame Generation", ImGuiTreeNodeFlags_DefaultOpen))
+	if (!ImGui::CollapsingHeader("DLSS Frame Generation"))
 	{
 		return;
 	}
@@ -633,7 +640,8 @@ void ImGuiPass::BuildStatsWindow(RenderContext *renderContext)
 	// Its own window, top right, out of the way of the settings.
 	const ImGuiIO &io = ImGui::GetIO();
 	ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 16.0f, 16.0f), ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
-	if (!ImGui::Begin("Stats", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing))
+	ImGui::SetNextWindowSize(ImVec2(560.0f, std::min(720.0f, io.DisplaySize.y - 32.0f)), ImGuiCond_FirstUseEver);
+	if (!ImGui::Begin("Stats", nullptr, ImGuiWindowFlags_NoFocusOnAppearing))
 	{
 		ImGui::End();
 		return;
@@ -693,10 +701,19 @@ void ImGuiPass::BuildStatsWindow(RenderContext *renderContext)
 				timings.size(),
 				graph_.GetTotalBatchCount(),
 				FormatBytes(graph_.GetTransientMemorySize()).text);
-	PassTimingTable(timings);
+	// The GPU table's pane is as tall as its bottom edge is dragged; the CPU table's takes the rest of the window.
+	if (ImGui::BeginChild("GPU timings pane", ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing() * 18.0f),
+						  ImGuiChildFlags_ResizeY))
+	{
+		PassTimingTable(timings);
+	}
+	ImGui::EndChild();
 
-	ImGui::Separator();
-	CpuScopeTable(cpu);
+	if (ImGui::BeginChild("CPU timings pane", ImVec2(0.0f, 0.0f)))
+	{
+		CpuScopeTable(cpu);
+	}
+	ImGui::EndChild();
 	ImGui::End();
 }
 
@@ -723,7 +740,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		SceneUI(scene_, settings_.animation);
 	}
 
-	if (ImGui::CollapsingHeader("Render mode", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("Render mode"))
 	{
 		int mode = static_cast<int>(settings_.renderMode);
 		ImGui::RadioButton("Real-time", &mode, static_cast<int>(RenderMode::RealTime));
@@ -784,7 +801,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		}
 	}
 
-	if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("Camera"))
 	{
 		const uint32_t stillCameras = scene_.GetStillCameraCount();
 		if (stillCameras > 0)
@@ -834,7 +851,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::TextDisabled("Saved beside the scene and restored at startup");
 	}
 
-	if (ImGui::CollapsingHeader("DLSS Ray Reconstruction", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("DLSS Ray Reconstruction"))
 	{
 		if (!rayReconstructionSupported_)
 		{
@@ -928,7 +945,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 
 	BuildFrameGenerationUI(reference);
 
-	if (ImGui::CollapsingHeader("Sun", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("Sun"))
 	{
 		SunSettings &sun = settings_.sun;
 		// Drags of 0.1 degrees per pixel, finer than a slider's whole range across its width.
@@ -963,7 +980,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::DragFloat("Intensity", &sun.intensity, 0.05f, 0.0f, 1000.0f, "%.2f");
 	}
 
-	if (ImGui::CollapsingHeader("Caustic photons", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("Caustic photons"))
 	{
 		PhotonSettings &photons = settings_.photons;
 		ImGui::Checkbox("Enabled##photons", &photons.enabled);
@@ -1024,7 +1041,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::EndDisabled();
 	}
 
-	if (settings_.animation.available && ImGui::CollapsingHeader("Animation", ImGuiTreeNodeFlags_DefaultOpen))
+	if (settings_.animation.available && ImGui::CollapsingHeader("Animation"))
 	{
 		AnimationSettings &animation = settings_.animation;
 		ImGui::Text("%u instance(s) move", scene_.GetDynamicInstanceCount());
@@ -1057,7 +1074,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		}
 	}
 
-	if (ImGui::CollapsingHeader("Lights", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("Lights"))
 	{
 		LightSettings &lights = settings_.lights;
 		const uint32_t lightCount = scene_.GetLightCount();
@@ -1139,7 +1156,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::EndDisabled();
 	}
 
-	if (ImGui::CollapsingHeader("Light swarms", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("Light swarms"))
 	{
 		LightSwarmSettings &swarms = settings_.swarms;
 		ImGui::Checkbox("Enabled##swarms", &swarms.enabled);
@@ -1195,7 +1212,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::EndDisabled();
 	}
 
-	if (ImGui::CollapsingHeader("Specular antialiasing", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("Specular antialiasing"))
 	{
 		SpecularAASettings &specularAA = settings_.specularAA;
 		ImGui::BeginDisabled(unbiasedReference);
@@ -1223,7 +1240,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::EndDisabled();
 	}
 
-	if (ImGui::CollapsingHeader("Sky", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("Sky"))
 	{
 		AtmosphereSettings &atmosphere = settings_.atmosphere;
 		ImGui::Checkbox("Atmosphere", &atmosphere.enabled);
@@ -1336,7 +1353,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		}
 	}
 
-	if (ImGui::CollapsingHeader("Rendering", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("Rendering"))
 	{
 		ImGui::SliderInt("Diffuse bounces", &settings_.maxDiffuseBounces, 0, kMaxBounces);
 		ImGui::SetItemTooltip("Indirect bounces off diffuse, diffuse transmission, subsurface and fuzz lobes");
@@ -1513,7 +1530,10 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SetItemTooltip("Path segments whose hits filter textures anisotropically (16x), the rest trilinearly. "
 							  "0 = none, 1 = camera hits only");
 		ImGui::EndDisabled();
+	}
 
+	if (ImGui::CollapsingHeader("Exposure & tone mapping"))
+	{
 		ImGui::Checkbox("Auto exposure", &settings_.autoExposure);
 		ImGui::SetItemTooltip("Exposure from each frame's luminance histogram, adapting over time");
 		ImGui::SliderFloat(settings_.autoExposure ? "Exposure compensation" : "Exposure",
@@ -1596,8 +1616,11 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 			ImGui::SetItemTooltip("Blend from the tone mapper's output (0) to the graded image (1)");
 			ImGui::EndDisabled();
 		}
+	}
 
-		ImGui::Checkbox("Bloom", &settings_.bloom);
+	if (ImGui::CollapsingHeader("Bloom"))
+	{
+		ImGui::Checkbox("Enabled##Bloom", &settings_.bloom);
 		ImGui::BeginDisabled(!settings_.bloom);
 		ImGui::SliderFloat("Bloom strength",
 						   &settings_.bloomStrength,
@@ -1611,9 +1634,12 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::Checkbox("Bloom the sun", &settings_.bloomSun);
 		ImGui::SetItemTooltip("Off: the sun disc seen directly is left out of the bloom, its reflections still bloom");
 		ImGui::EndDisabled();
+	}
 
+	if (ImGui::CollapsingHeader("Lens flare"))
+	{
 		LensFlareSettings &flare = settings_.lensFlare;
-		ImGui::Checkbox("Lens flare", &flare.enabled);
+		ImGui::Checkbox("Enabled##LensFlare", &flare.enabled);
 		ImGui::SetItemTooltip("Ghosts traced through a real lens prescription and the iris's diffraction starburst, "
 							  "for the brightest lights in view");
 		ImGui::BeginDisabled(!flare.enabled);
@@ -1676,7 +1702,10 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		ImGui::SetItemTooltip(
 				"Half the starburst's side over half the screen's height, at f/8; it scales with the f-number");
 		ImGui::EndDisabled();
+	}
 
+	if (ImGui::CollapsingHeader("Film grain & vignette"))
+	{
 		ImGui::Checkbox("Film grain", &settings_.filmGrain);
 		ImGui::BeginDisabled(!settings_.filmGrain);
 		ImGui::SliderFloat("Grain strength", &settings_.filmGrainStrength, 0.0f, 0.2f, "%.3f");
@@ -1799,7 +1828,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 		}
 	}
 
-	if (ImGui::CollapsingHeader("Memory", ImGuiTreeNodeFlags_DefaultOpen))
+	if (ImGui::CollapsingHeader("Memory"))
 	{
 		MemoryUI(renderContext->GetMemoryStats());
 	}
