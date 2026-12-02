@@ -40,8 +40,8 @@ struct PathTracerGuides
 class PathTracerPass
 {
 public:
-	// photons: the caustic photons to trace, or null for none. Ignored in the reference, which converges to the path
-	// tracer's own caustics.
+	// photons: the caustic photons to trace, or null for none. Left out in the reference, which converges to the path
+	// tracer's own caustics. rayReconstruction: built for DLSS-RR, whose guides it writes outside the reference.
 	PathTracerPass(RenderContext *renderContext,
 				   const RenderGPUScene &scene,
 				   const Camera &camera,
@@ -58,6 +58,11 @@ public:
 	// Follows a new RenderContext render resolution (another DLSS mode): remakes the targets read back the next frame
 	// at the new size. Call with the GPU idle.
 	void OnRenderResolutionChanged();
+
+	// Switches between the reference and the real-time paths at the RenderContext's render resolution (the window's
+	// for the reference), keeping the pipelines made for either: frees what only the old mode reads and makes what
+	// the new one does. The reference's sum starts over. Call with the GPU idle.
+	void SetReference(bool reference);
 
 	// This frame's guides, DLSS-RR only.
 	const PathTracerGuides &GetGuides() const
@@ -120,10 +125,10 @@ public:
 		return reference_;
 	}
 
-	// Whether it writes the guides (for DLSS-RR) each frame.
+	// Whether it writes the guides (for DLSS-RR) each frame: built for DLSS-RR and not in the reference.
 	bool HasGuides() const
 	{
-		return rayReconstruction_;
+		return rayReconstruction_ && !reference_;
 	}
 
 	// The reference's paths per pixel so far, and the wall-clock seconds they took.
@@ -184,11 +189,11 @@ private:
 	const RenderSettings &settings_;
 	const SkyAtmospherePass &atmosphere_;
 	const bool rayReconstruction_;
-	const bool reference_;
+	bool reference_;
 
-	// Indexed by shaderExecutionReordering, atmosphere, inline shadows, opacity micromaps, then primary surface
-	// replacement.
-	Pipeline pipelines_[2][2][2][2][2][2];
+	// Indexed by the reference, shaderExecutionReordering, atmosphere, inline shadows, opacity micromaps, primary
+	// surface replacement, then the SG light tree.
+	Pipeline pipelines_[2][2][2][2][2][2][2];
 	bool serSupported_ = false;
 	bool serFailed_ = false; // the SER pipeline did not compile, so stay on the plain one
 	bool ommFailed_ = false; // the opacity micromap pipeline did not compile, so trace without them
@@ -197,13 +202,13 @@ private:
 	rg::ResourceId output_;
 	PathTracerGuides guides_;
 	rg::ResourceId deferredBranches_;
-	// The guides the paths read back the next frame, DLSS-RR only.
+	// The guides the paths read back the next frame, DLSS-RR outside the reference only.
 	ResourceHandle specularHitDistance_ = InvalidResourceHandle;
 	ResourceHandle psrOutcome_ = InvalidResourceHandle;
 	ResourceHandle cameraState_ = InvalidResourceHandle; // GpuCameraState per pixel, DLSS-RR only
 	ResourceHandle exposure_[2] = { InvalidResourceHandle, InvalidResourceHandle };
 	FlareVisibility flare_;
-	CausticPhotons *const photons_; // null without caustic photons, and in the reference
+	CausticPhotons *const photons_; // null without caustic photons; not traced in the reference
 	std::vector<ResourceHandle> frameConstants_; // one per frame in flight, CPU-written each frame
 	uint width_ = 0;
 	uint height_ = 0;
@@ -211,7 +216,8 @@ private:
 	uint jitterIndex_ = 0;
 	float2 jitter_ = { 0.0f, 0.0f };
 
-	// Reference only. The key is the last dispatch's constants without what changes every frame anyway.
+	// Reference only (accumulation_ is made and freed with it). The key is the last dispatch's constants without what
+	// changes every frame anyway.
 	ResourceHandle accumulation_ = InvalidResourceHandle; // RGBA32F sum of the paths so far
 	uint accumulatedSamples_ = 0;
 	FrameConstants accumulationKey_ = {};

@@ -723,7 +723,7 @@ void ImGuiPass::BuildUI(RenderContext *renderContext)
 								  "frame's jitter, so they cut the noise RR is given but add no antialiasing");
 		}
 
-		// The passes are rebuilt for a new mode before the next frame.
+		// The renderer switches to a new mode before the next frame.
 		if (reference && pathTracer_.IsReference())
 		{
 			ReferenceSettings &referenceSettings = settings_.reference;

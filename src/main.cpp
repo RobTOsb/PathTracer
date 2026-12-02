@@ -508,12 +508,12 @@ int Run(const char *scenePath)
 			CPU_SCOPE("UI");
 			renderer->BuildUI(renderContext.get());
 		}
-		// Another DLSS mode or preset keeps the passes and their compiled pipelines; turning DLSS-RR on or off, another
-		// render mode, or a mode without a render size rebuilds them.
+		// Another render mode, DLSS mode or preset keeps the passes and their compiled pipelines; turning DLSS-RR on or
+		// off for the real-time paths, or a DLSS mode without a render size, rebuilds them.
 		bool rebuild = !renderer->IsBuiltFor(settings);
 		if (!rebuild)
 		{
-			rebuild = !renderer->ApplyRayReconstructionSettings(renderContext.get(), streamline, settings);
+			rebuild = !renderer->ApplySettings(renderContext.get(), streamline, settings);
 		}
 		if (rebuild)
 		{

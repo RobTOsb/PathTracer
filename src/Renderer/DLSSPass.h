@@ -40,7 +40,7 @@ private:
 	const Camera &camera_;
 	const RenderSettings &settings_;
 
-	// Renderer::ApplyRayReconstructionSettings changes the mode and preset; main rebuilds the pass when DLSS-RR turns
+	// Renderer::ApplySettings changes the mode and preset; main rebuilds the pass when DLSS-RR turns
 	// on or off.
 	DLSSMode mode_ = DLSSMode::Off;
 	DLSSRayReconstructionPreset preset_ = DLSSRayReconstructionPreset::Default;

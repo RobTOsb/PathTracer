@@ -58,8 +58,7 @@ Renderer::Renderer(RenderContext *renderContext,
 	dlssMode_(settings.dlssMode), rrPreset_(settings.rrPreset),
 	frameGeneration_(rayReconstruction_ && streamline.IsFrameGenerationSupported()),
 	atmosphere_(renderContext, scene, camera, settings),
-	photons_(renderMode_ == RenderMode::Reference ? nullptr
-												  : std::make_unique<CausticPhotons>(renderContext, scene, settings)),
+	photons_(std::make_unique<CausticPhotons>(renderContext, scene, settings)),
 	pathTracer_(renderContext,
 				scene,
 				camera,
@@ -93,54 +92,75 @@ Renderer::Renderer(RenderContext *renderContext,
 
 bool Renderer::IsBuiltFor(const RenderSettings &settings) const
 {
-	// Only DLSS-RR on or off changes the pipelines (DLSS_RR) and which passes there are.
-	return settings.renderMode == renderMode_ &&
-		   (settings.dlssMode == DLSSMode::Off) == (dlssMode_ == DLSSMode::Off);
+	// Only DLSS-RR on or off changes the pipelines (DLSS_RR) and which passes there are. Any renderer can switch to
+	// the reference; leaving it, the real-time paths need DLSS-RR exactly when it was built with it. (Built in the
+	// reference, it was built without, so the first switch to real-time with DLSS-RR on rebuilds.)
+	return settings.renderMode == RenderMode::Reference || (settings.dlssMode != DLSSMode::Off) == rayReconstruction_;
 }
 
-bool Renderer::ApplyRayReconstructionSettings(RenderContext *renderContext,
-											  Streamline &streamline,
-											  const RenderSettings &settings)
+bool Renderer::ApplySettings(RenderContext *renderContext, Streamline &streamline, const RenderSettings &settings)
 {
-	if (settings.dlssMode == dlssMode_ && settings.rrPreset == rrPreset_)
-	{
-		return true;
-	}
+	const bool reference = settings.renderMode == RenderMode::Reference;
+	const bool wasReference = renderMode_ == RenderMode::Reference;
+	const bool dlssChanged = settings.dlssMode != dlssMode_ || settings.rrPreset != rrPreset_;
+
 	if (!rayReconstruction_)
 	{
-		// Nothing follows them without DLSS-RR. The reference leaves the mode for when it ends, which rebuilds.
+		// Nothing follows the DLSS mode or preset without DLSS-RR; both modes trace at the window's resolution.
 		dlssMode_ = settings.dlssMode;
 		rrPreset_ = settings.rrPreset;
+		if (reference != wasReference)
+		{
+			CPU_SCOPE("Switch render mode");
+			renderContext->WaitForGPUIdle();
+			renderMode_ = settings.renderMode;
+			pathTracer_.SetReference(reference);
+			logi("Render mode: {}", reference ? "reference" : "real-time");
+		}
 		return true;
 	}
 
-	uint32_t renderWidth = renderContext->GetRenderWidth();
-	uint32_t renderHeight = renderContext->GetRenderHeight();
-	if (settings.dlssMode != dlssMode_ &&
-		!streamline.GetOptimalRenderSize(settings.dlssMode,
-										 renderContext->GetWindowWidth(),
-										 renderContext->GetWindowHeight(),
-										 renderWidth,
-										 renderHeight))
+	// The reference leaves the DLSS mode and preset for when it ends, which applies them.
+	if (reference ? wasReference : (!wasReference && !dlssChanged))
+	{
+		return true;
+	}
+
+	// The reference traces at the window's resolution (0 x 0), the real-time paths at the DLSS mode's.
+	uint32_t renderWidth = 0;
+	uint32_t renderHeight = 0;
+	if (!reference && !streamline.GetOptimalRenderSize(settings.dlssMode,
+													   renderContext->GetWindowWidth(),
+													   renderContext->GetWindowHeight(),
+													   renderWidth,
+													   renderHeight))
 	{
 		return false;
 	}
 
-	CPU_SCOPE("Apply DLSS settings");
+	CPU_SCOPE("Apply render mode / DLSS settings");
 	renderContext->WaitForGPUIdle();
-	// Freed before Streamline makes it again for the new mode, size or preset, so two are never held at once.
+	// Freed before Streamline makes it again for the new mode, size or preset, so two are never held at once, and
+	// not held at all through the reference.
 	streamline.FreeRayReconstruction();
 	renderContext->SetRenderResolution(renderWidth, renderHeight);
+	renderMode_ = settings.renderMode;
+	pathTracer_.SetReference(reference);
 	pathTracer_.OnRenderResolutionChanged();
 	guideView_->OnRenderResolutionChanged();
-	dlss_->SetModeAndPreset(settings.dlssMode, settings.rrPreset);
-	dlssMode_ = settings.dlssMode;
-	rrPreset_ = settings.rrPreset;
-	logi("Render resolution {}x{}, output {}x{}, DLSS-RR mode or preset changed",
+	if (!reference)
+	{
+		// Also after the reference, so DLSS-RR starts without the history from before it.
+		dlss_->SetModeAndPreset(settings.dlssMode, settings.rrPreset);
+		dlssMode_ = settings.dlssMode;
+		rrPreset_ = settings.rrPreset;
+	}
+	logi("Render resolution {}x{}, output {}x{}, {}",
 		 renderContext->GetRenderWidth(),
 		 renderContext->GetRenderHeight(),
 		 renderContext->GetWindowWidth(),
-		 renderContext->GetWindowHeight());
+		 renderContext->GetWindowHeight(),
+		 reference ? "reference" : "DLSS-RR on");
 	return true;
 }
 
@@ -153,7 +173,8 @@ void Renderer::AddPasses(FrameGraph &frame)
 {
 	// DLSS-RR's output when it is on, the path tracer's radiance otherwise.
 	rg::ResourceId hdr = pathTracer_.AddPasses(frame);
-	if (dlss_)
+	const bool reference = renderMode_ == RenderMode::Reference;
+	if (dlss_ && !reference)
 	{
 		hdr = dlss_->AddPasses(frame, hdr);
 	}
@@ -162,7 +183,7 @@ void Renderer::AddPasses(FrameGraph &frame)
 	const rg::ResourceId bloomed = bloom_.AddPasses(frame, hdr);
 	lensFlare_.AddPasses(frame, bloomed);
 	tonemap_.AddPasses(frame, bloomed);
-	if (guideView_)
+	if (guideView_ && !reference)
 	{
 		guideView_->AddPasses(frame);
 	}

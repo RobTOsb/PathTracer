@@ -40,7 +40,7 @@ PathTracerPass::PathTracerPass(RenderContext *renderContext,
 							   bool rayReconstruction,
 							   bool reference) :
 	renderContext_(renderContext), scene_(scene), camera_(camera), settings_(settings), atmosphere_(atmosphere),
-	rayReconstruction_(rayReconstruction), reference_(reference), photons_(reference ? nullptr : photons)
+	rayReconstruction_(rayReconstruction), reference_(reference), photons_(photons)
 {
 	serSupported_ = renderContext->GetShaderExecutionReorderingSupport().supported;
 
@@ -79,7 +79,7 @@ PathTracerPass::~PathTracerPass()
 
 void PathTracerPass::CreateHistoryTargets()
 {
-	if (!rayReconstruction_)
+	if (!HasGuides())
 	{
 		return;
 	}
@@ -107,6 +107,33 @@ void PathTracerPass::DestroyHistoryTargets()
 	}
 }
 
+void PathTracerPass::SetReference(bool reference)
+{
+	if (reference == reference_)
+	{
+		return;
+	}
+	// The caller has waited for the GPU. What only one mode reads goes before the other's is made, so the two are
+	// never held at once: the guides read back the next frame for DLSS-RR, the reference's sum.
+	DestroyHistoryTargets();
+	if (accumulation_ != InvalidResourceHandle)
+	{
+		renderContext_->DestroyResource(accumulation_);
+		accumulation_ = InvalidResourceHandle;
+	}
+	reference_ = reference;
+	width_ = renderContext_->GetRenderWidth();
+	height_ = renderContext_->GetRenderHeight();
+	if (reference_)
+	{
+		accumulation_ = CreateTarget(Format::R32G32B32A32_FLOAT, "PathTracer_Accumulation");
+		accumulatedSamples_ = 0; // starts the sum over
+	}
+	CreateHistoryTargets();
+	// Its pipeline now, rather than in the first frame's recording.
+	SelectPipeline();
+}
+
 void PathTracerPass::OnRenderResolutionChanged()
 {
 	const uint width = renderContext_->GetRenderWidth();
@@ -127,7 +154,7 @@ const PathTracerPass::Pipeline *PathTracerPass::SelectPipeline()
 	const bool atmosphere = atmosphere_.IsEnabled();
 	const bool inlineShadows = settings_.inlineShadowRays;
 	// The guides are only traced for ray reconstruction.
-	const bool psr = rayReconstruction_ && settings_.primarySurfaceReplacement;
+	const bool psr = HasGuides() && settings_.primarySurfaceReplacement;
 	const bool sgLightTree = settings_.lights.sgImportance;
 
 	// A failed opacity micromap or SER compile is logged once, and the pipeline without them takes over.
@@ -167,8 +194,10 @@ const PathTracerPass::Pipeline *PathTracerPass::GetPipeline(bool shaderExecution
 															bool psr,
 															bool sgLightTree)
 {
-	Pipeline &pipeline = pipelines_[shaderExecutionReordering ? 1 : 0][atmosphere ? 1 : 0][inlineShadows ? 1 : 0]
-								   [opacityMicromaps ? 1 : 0][psr ? 1 : 0][sgLightTree ? 1 : 0];
+	// The reference and the real-time pipelines both stay once made, so switching between them only compiles the first
+	// time.
+	Pipeline &pipeline = pipelines_[reference_ ? 1 : 0][shaderExecutionReordering ? 1 : 0][atmosphere ? 1 : 0]
+								   [inlineShadows ? 1 : 0][opacityMicromaps ? 1 : 0][psr ? 1 : 0][sgLightTree ? 1 : 0];
 	if (pipeline.pipeline == InvalidPipelineHandle)
 	{
 		pipeline = CreatePipeline(shaderExecutionReordering,
@@ -197,10 +226,10 @@ PathTracerPass::Pipeline PathTracerPass::CreatePipeline(bool shaderExecutionReor
 		desc.exports.insert(desc.exports.end(), { "ShadowMiss", "ShadowClosestHit", "ShadowAnyHit" });
 		desc.hitGroups.push_back(RaytracingHitGroup{ "ShadowHitGroup", "ShadowClosestHit", "ShadowAnyHit", "" });
 	}
-	desc.maxPayloadSizeInBytes = rayReconstruction_ ? kMaxPayloadSizeInBytesRR : kMaxPayloadSizeInBytes;
+	desc.maxPayloadSizeInBytes = HasGuides() ? kMaxPayloadSizeInBytesRR : kMaxPayloadSizeInBytes;
 	desc.maxAttributeSizeInBytes = 8; // triangle barycentrics
 	desc.maxTraceRecursionDepth = 1; // primary and shadow rays are both traced from raygen
-	if (rayReconstruction_)
+	if (HasGuides())
 	{
 		desc.defines.push_back("DLSS_RR");
 	}
@@ -296,7 +325,7 @@ void PathTracerPass::BindRaytracing(rg::PassContext &ctx,
 	rc.SetRaytracingSRV(13, Handle(scene_.GetLightPowerBuffer()));
 	rc.SetRaytracingSRV(14, scene_.GetLightEmitterBuffer());
 	rc.SetRaytracingSRV(15, scene_.GetEmissionScaleBuffer());
-	if (rayReconstruction_)
+	if (HasGuides())
 	{
 		rc.SetRaytracingSRV(16, scene_.GetPreviousTransformBuffer());
 	}
@@ -319,13 +348,13 @@ void PathTracerPass::BindRaytracing(rg::PassContext &ctx,
 									   specularHitDistance_,
 									   Handle(guides_.specularMotionVectors),
 									   cameraState_ };
-	const uint32_t targetCount = rayReconstruction_ ? 9 : 1;
+	const uint32_t targetCount = HasGuides() ? 9 : 1;
 	for (uint32_t i = 0; i < targetCount; ++i)
 	{
 		rc.SetRaytracingUAV(i, targets[i]);
 	}
 	rc.SetRaytracingUAV(9, Handle(deferredBranches_));
-	if (rayReconstruction_)
+	if (HasGuides())
 	{
 		rc.SetRaytracingUAV(10, Handle(guides_.shadowChanges));
 		rc.SetRaytracingUAV(11, Handle(guides_.responsivity));
@@ -376,7 +405,7 @@ rg::ResourceId PathTracerPass::AddPasses(FrameGraph &frame)
 	const ResourceHandle exposure = exposure_[renderContext->GetCurrentFrame() & 1u];
 
 	// Index 0 of the Halton sequence is the pixel corner, so start at 1.
-	jitter_ = rayReconstruction_ ? dlssJitter(jitterIndex_ % kJitterPhaseCount + 1) : float2(0.0f, 0.0f);
+	jitter_ = HasGuides() ? dlssJitter(jitterIndex_ % kJitterPhaseCount + 1) : float2(0.0f, 0.0f);
 	++jitterIndex_;
 
 	FrameConstants constants = {};
@@ -552,7 +581,7 @@ rg::ResourceId PathTracerPass::AddPasses(FrameGraph &frame)
 		constants.clouds = atmosphere_.GetCloudParameters();
 	}
 	constants.frameIndex = renderContext->GetCurrentFrame();
-	if (photons_ != nullptr)
+	if (photons_ != nullptr && !reference_)
 	{
 		photons_->Prepare(constants, sunActive, halfRadius * 2.0f, width_, height_);
 	}
@@ -632,7 +661,7 @@ rg::ResourceId PathTracerPass::AddPasses(FrameGraph &frame)
 	const Pipeline *pipeline = SelectPipeline();
 
 	// Moving shadows are found against last frame's TLAS of the kind this pipeline's shadow rays trace.
-	if (rayReconstruction_ && settings_.shadowChangeMask && scene_.MovedSinceLastFrame())
+	if (HasGuides() && settings_.shadowChangeMask && scene_.MovedSinceLastFrame())
 	{
 		constants.shadowChanges = 1;
 		constants.previousScene =
@@ -646,7 +675,7 @@ rg::ResourceId PathTracerPass::AddPasses(FrameGraph &frame)
 
 	// photons: the photons run this frame. photonPasses: their passes are in the graph, whenever photons are on, so
 	// that the sun setting or the casters leaving the view does not change the graph; without photons they skip.
-	const bool photonPasses = photons_ != nullptr && photons_->IsInGraph();
+	const bool photonPasses = photons_ != nullptr && !reference_ && photons_->IsInGraph();
 	const bool photons = photonPasses && photons_->IsActive();
 	const uint64_t pixels = static_cast<uint64_t>(width_) * height_;
 	auto transientBuffer = [&](uint64_t count, uint32_t stride, const char *debugName)
@@ -661,7 +690,7 @@ rg::ResourceId PathTracerPass::AddPasses(FrameGraph &frame)
 
 	// What this frame builds for its own use: the radiance, the guides, the glass branches and the photons' scratch.
 	output_ = CreateTransientTarget(frame, Format::R16G16B16A16_FLOAT, "PathTracer_Radiance");
-	if (rayReconstruction_)
+	if (HasGuides())
 	{
 		guides_.diffuseAlbedo = CreateTransientTarget(frame, Format::R8G8B8A8_UNORM, "PathTracer_DiffuseAlbedo");
 		guides_.specularAlbedo = CreateTransientTarget(frame, Format::R16G16B16A16_FLOAT, "PathTracer_SpecularAlbedo");
@@ -710,7 +739,7 @@ rg::ResourceId PathTracerPass::AddPasses(FrameGraph &frame)
 		pending->written = true;
 	};
 	// Declared whenever the scene can move, not only in the frames it did, so that moving does not change the graph.
-	const bool previousShadows = rayReconstruction_ && settings_.shadowChangeMask && scene_.HasDynamicInstances();
+	const bool previousShadows = HasGuides() && settings_.shadowChangeMask && scene_.HasDynamicInstances();
 
 	// What every DispatchRays of this pipeline reads: the TLASes, the lights and their tree, the sky.
 	auto useScene = [&](rg::Pass &pass)
@@ -748,7 +777,7 @@ rg::ResourceId PathTracerPass::AddPasses(FrameGraph &frame)
 	rg::Pass paths = rg::Pass::Compute("PathTracer/Paths");
 	useScene(paths);
 	FrameGraph::Use(paths, output_, rtWrite);
-	if (rayReconstruction_)
+	if (HasGuides())
 	{
 		for (rg::ResourceId guide: { guides_.diffuseAlbedo,
 									 guides_.specularAlbedo,
